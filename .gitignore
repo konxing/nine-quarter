@@ -1,3 +1,6 @@
+# 隔离开发工作区
+.worktrees/
+
 # Python
 .venv/
 __pycache__/
