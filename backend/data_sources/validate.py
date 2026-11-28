@@ -64,6 +64,23 @@ def bar_errors(row: dict) -> list[str]:
     return errors
 
 
+def check_indices(conn: sqlite3.Connection, date: str,
+                  codes: tuple[str, ...]) -> tuple[bool, str]:
+    """所有基准指数必须在目标日有有效收盘价。"""
+    if not codes:
+        return False, "未配置基准指数"
+    missing = []
+    for code in codes:
+        row = conn.execute(
+            "SELECT 1 FROM index_bars WHERE code=? AND date=? AND close IS NOT NULL",
+            (code, date)).fetchone()
+        if row is None:
+            missing.append(code)
+    if missing:
+        return False, f"{date} 基准指数缺失：{', '.join(missing)}"
+    return True, f"{date} 基准指数完整：{len(codes)} 个"
+
+
 def check_coverage(
     conn: sqlite3.Connection, date: str, min_coverage: float = 0.9
 ) -> tuple[bool, float, str]:

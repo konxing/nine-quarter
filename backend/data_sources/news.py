@@ -39,12 +39,15 @@ def save_news(conn: sqlite3.Connection, items: list[dict]) -> tuple[int, int]:
 
 
 def unanalyzed_news(conn: sqlite3.Connection, scope: str | None = None,
-                    limit: int = 200) -> list[dict]:
+                    limit: int = 200, before: str | None = None) -> list[dict]:
     q = "SELECT * FROM news WHERE ai_analyzed=0"
     params: list = []
     if scope:
         q += " AND scope=?"
         params.append(scope)
+    if before:
+        q += " AND publish_time<>'' AND substr(publish_time,1,10)<=?"
+        params.append(before[:10])
     q += " ORDER BY publish_time DESC LIMIT ?"
     params.append(limit)
     return [dict(r) for r in conn.execute(q, params)]

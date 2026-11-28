@@ -53,9 +53,17 @@ def cmd_status(args) -> None:
         conn.close()
 
 
+def _require_current_date(value: str | None) -> None:
+    from .pipeline import beijing_today
+
+    if value and value != beijing_today():
+        raise SystemExit("历史或未来日期不可回放；生产流程只允许北京时间当前日期")
+
+
 def cmd_daily(args) -> None:
     from .ai_config import apply_ai_overrides, load_ai_overrides
     from .pipeline import DataNotReadyError, run_daily
+    _require_current_date(args.date)
     init_db(settings.db_path)
     conn = connect(settings.db_path)
     try:
@@ -71,6 +79,7 @@ def cmd_daily(args) -> None:
 def cmd_morning(args) -> None:
     from .ai_config import apply_ai_overrides, load_ai_overrides
     from .pipeline import run_morning
+    _require_current_date(args.date)
     init_db(settings.db_path)
     conn = connect(settings.db_path)
     try:
@@ -106,10 +115,10 @@ def main() -> None:
     sub.add_parser("backfill").set_defaults(fn=cmd_backfill)
     sub.add_parser("status").set_defaults(fn=cmd_status)
     d = sub.add_parser("daily")
-    d.add_argument("--date", default=None, help="YYYY-MM-DD，默认北京时间今日")
+    d.add_argument("--date", default=None, help="YYYY-MM-DD，只允许北京时间当前日期")
     d.set_defaults(fn=cmd_daily)
     m = sub.add_parser("morning")
-    m.add_argument("--date", default=None)
+    m.add_argument("--date", default=None, help="YYYY-MM-DD，只允许北京时间当前日期")
     m.set_defaults(fn=cmd_morning)
     inf = sub.add_parser("info")
     inf.add_argument("--force", action="store_true", help="强制刷新已有行业")

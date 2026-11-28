@@ -29,7 +29,7 @@ from .data_sources.update import (
     update_bars,
     update_indices,
 )
-from .data_sources.validate import check_coverage
+from .data_sources.validate import check_coverage, check_indices
 from .review.review_pipeline import run_review
 from .runtime.jobs import (
     JobHeartbeat,
@@ -129,6 +129,9 @@ def _update_market_data(conn: sqlite3.Connection, cfg: Settings, today: str) -> 
     ok, _cov, detail = check_coverage(conn, target, cfg.min_data_coverage)
     if not ok:
         raise DataNotReadyError(detail)
+    indices_ok, index_detail = check_indices(conn, target, cfg.index_codes)
+    if not indices_ok:
+        raise DataNotReadyError(index_detail)
     return target
 
 
