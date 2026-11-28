@@ -33,7 +33,7 @@ def app(tmp_path, monkeypatch):
 def _status(root, **kw):
     st = core.Status(root=root, venv_python=root / ".venv" / "Scripts" / "python.exe",
                      python_deps=True, node_modules=True, npm_ok=True, db_exists=True,
-                     bars=100, stocks=10,
+                     frontend_build=True, bars=100, stocks=10,
                      ai={"configured": True, "model": "ep-1", "key_configured": True,
                          "key_masked": "****1234", "base_url": "https://x", "source": "db"})
     for k, v in kw.items():
@@ -55,6 +55,11 @@ class TestWizard:
         app._apply_status(_status(tmp_path, bars=0), initial=True)
         app.update()
         assert app._step == 1
+
+    def test_missing_frontend_build_returns_to_environment_step(self, app, tmp_path):
+        app._apply_status(_status(tmp_path, frontend_build=False), initial=True)
+        app.update()
+        assert app._step == 0
 
     def test_console_when_everything_ready(self, app, tmp_path):
         app._apply_status(_status(tmp_path), initial=True)

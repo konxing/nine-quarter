@@ -29,6 +29,7 @@ class TestSelfcheckWithoutConsole:
         from launcher import __main__ as entry
         (tmp_path / "backend").mkdir()
         (tmp_path / "frontend").mkdir()
+        (tmp_path / "VERSION").write_text("3.0.0\n", encoding="utf-8")
         monkeypatch.setattr(sys, "argv", ["nine-quarter", "--selfcheck",
                                           "--root", str(tmp_path)])
         monkeypatch.setattr(sys, "stdout", None)
@@ -37,4 +38,7 @@ class TestSelfcheckWithoutConsole:
         assert out.exists()
         payload = json.loads(out.read_text(encoding="utf-8"))
         assert payload["root"] == str(tmp_path)
+        assert payload["version"] == "3.0.0"
+        assert payload["schema_version"] == 0
+        assert payload["frontend_build"] is False
         assert payload["needs_setup"] is True

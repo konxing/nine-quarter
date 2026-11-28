@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -49,6 +50,62 @@ def port_open(port: int, host: str = "127.0.0.1") -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.4)
         return s.connect_ex((host, port)) == 0
+
+
+def release_version(root: Path) -> str:
+    path = Path(root) / "VERSION"
+    try:
+        return path.read_text(encoding="utf-8").strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def frontend_built(root: Path) -> bool:
+    return (Path(root) / "frontend" / ".next" / "BUILD_ID").is_file()
+
+
+def http_json(url: str, timeout: float = 2) -> dict:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def url_ok(url: str, timeout: float = 2) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return 200 <= resp.status < 400
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
+def wait_until_ready(root: Path, backend_proc=None, frontend_proc=None,
+                     timeout: float = 60) -> tuple[bool, str]:
+    """Wait for application-level health, not merely open TCP ports."""
+    deadline = time.monotonic() + timeout
+    last = "服务尚未响应"
+    backend_url = f"http://127.0.0.1:{BACKEND_PORT}/api/health"
+    frontend_url = f"http://127.0.0.1:{FRONTEND_PORT}/"
+    while True:
+        if backend_proc is not None and backend_proc.poll() is not None:
+            return False, "后端提前退出，请查看 logs/launcher-backend.log"
+        if frontend_proc is not None and frontend_proc.poll() is not None:
+            return False, "前端提前退出，请查看 logs/launcher-frontend.log"
+        try:
+            health = http_json(backend_url)
+            if health.get("name") != "nine-quarter":
+                return False, f"{BACKEND_PORT} 端口被非 nine-quarter 服务占用"
+            if not health.get("ready"):
+                last = "后端已连接但尚未就绪"
+            elif url_ok(frontend_url):
+                return True, "服务已就绪"
+            else:
+                last = "后端已就绪，前端尚未可访问"
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            last = f"等待服务响应：{e}"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, f"等待服务就绪超时：{last}"
+        time.sleep(min(1.0, remaining))
 
 
 def mask_key(key: str) -> str:
@@ -167,24 +224,30 @@ class Status:
     python_deps: bool = False
     node_modules: bool = False
     npm_ok: bool = False
+    frontend_build: bool = False
     db_exists: bool = False
+    schema_version: int = 0
+    version: str = "unknown"
     bars: int = 0
     stocks: int = 0
     ai: dict = field(default_factory=dict)
     backend_open: bool = False
     frontend_open: bool = False
+    backend_ready: bool = False
+    frontend_ready: bool = False
 
     @property
     def needs_setup(self) -> bool:
         return not (self.python_deps and self.node_modules and self.npm_ok
-                    and self.bars > 0 and self.ai.get("configured"))
+                    and self.frontend_build and self.bars > 0
+                    and self.ai.get("configured"))
 
 
 def detect(root: Path) -> Status:
     root = Path(root)
     py = venv_python(root)
     db = _db_path(root)
-    bars = stocks = 0
+    bars = stocks = schema_version = 0
     db_exists = db.exists()
     if db_exists:
         try:
@@ -192,19 +255,32 @@ def detect(root: Path) -> Status:
             try:
                 bars = conn.execute("SELECT COUNT(*) FROM daily_bars").fetchone()[0]
                 stocks = conn.execute("SELECT COUNT(*) FROM stocks").fetchone()[0]
+                schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
             finally:
                 conn.close()
         except sqlite3.Error:
-            bars = stocks = 0
+            bars = stocks = schema_version = 0
+    backend_open = port_open(BACKEND_PORT)
+    frontend_open = port_open(FRONTEND_PORT)
+    backend_ready = False
+    if backend_open:
+        try:
+            health = http_json(f"http://127.0.0.1:{BACKEND_PORT}/api/health")
+            backend_ready = health.get("name") == "nine-quarter" and bool(health.get("ready"))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            backend_ready = False
     return Status(
         root=root, venv_python=py,
         python_deps=python_deps_ok(py) if py else False,
         node_modules=(root / "frontend" / "node_modules" / "next").exists(),
         npm_ok=npm_executable() is not None,
-        db_exists=db_exists, bars=bars, stocks=stocks,
+        frontend_build=frontend_built(root),
+        db_exists=db_exists, schema_version=schema_version,
+        version=release_version(root), bars=bars, stocks=stocks,
         ai=read_ai_config(root),
-        backend_open=port_open(BACKEND_PORT),
-        frontend_open=port_open(FRONTEND_PORT),
+        backend_open=backend_open, frontend_open=frontend_open,
+        backend_ready=backend_ready,
+        frontend_ready=url_ok(f"http://127.0.0.1:{FRONTEND_PORT}/") if frontend_open else False,
     )
 
 
@@ -282,7 +358,15 @@ def install_node_deps(root: Path, log, stop=None) -> int:
     if not npm:
         log("未找到 npm，请先安装 Node.js。")
         return -1
-    return run_step([npm, "install"], Path(root) / "frontend", log, stop)
+    return run_step([npm, "ci"], Path(root) / "frontend", log, stop)
+
+
+def build_frontend(root: Path, log, stop=None) -> int:
+    npm = npm_executable()
+    if npm is None:
+        log("未找到 npm，请先安装 Node.js。")
+        return -1
+    return run_step([npm, "run", "build"], Path(root) / "frontend", log, stop)
 
 
 def init_database(root: Path, log, stop=None) -> int:
@@ -330,10 +414,12 @@ def start_backend(root: Path, log_path: Path):
 
 
 def start_frontend(root: Path, log_path: Path):
+    if not frontend_built(root):
+        raise RuntimeError("缺少前端生产构建 .next/BUILD_ID，请先完成环境准备")
     npm = npm_executable()
     if not npm:
         raise RuntimeError("未找到 npm，请先安装 Node.js")
-    return _spawn([npm, "run", "dev"], Path(root) / "frontend", log_path)
+    return _spawn([npm, "run", "start"], Path(root) / "frontend", log_path)
 
 
 def stop_process(proc) -> None:

@@ -47,6 +47,35 @@ class TestDetect:
         (root / "frontend" / "node_modules" / "next").mkdir(parents=True)
         assert core.detect(root).node_modules is True
 
+    def test_frontend_production_build_detected(self, root):
+        build = root / "frontend" / ".next" / "BUILD_ID"
+        build.parent.mkdir(parents=True)
+        build.write_text("test-build", encoding="utf-8")
+        assert core.frontend_built(root) is True
+        assert core.detect(root).frontend_build is True
+
+    def test_missing_frontend_build_requires_setup(self, root, monkeypatch):
+        monkeypatch.setattr(core, "python_deps_ok", lambda py: True)
+        monkeypatch.setattr(core, "npm_executable", lambda: "npm.cmd")
+        (root / "frontend" / "node_modules" / "next").mkdir(parents=True)
+        db = root / "data" / "nine-quarter.db"
+        db.parent.mkdir()
+        c = sqlite3.connect(db)
+        c.executescript(
+            "CREATE TABLE daily_bars(code TEXT,date TEXT);"
+            "CREATE TABLE stocks(code TEXT);"
+            "CREATE TABLE app_settings(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT);"
+            "INSERT INTO daily_bars VALUES ('sh.600000','2026-11-10');"
+            "INSERT INTO stocks VALUES ('sh.600000');"
+            "INSERT INTO app_settings VALUES ('ai_base_url','https://x','now');"
+            "INSERT INTO app_settings VALUES ('ai_api_key','sk-test','now');"
+            "INSERT INTO app_settings VALUES ('ai_model','ep-1','now');")
+        c.commit()
+        c.close()
+        st = core.detect(root)
+        assert st.frontend_build is False
+        assert st.needs_setup is True
+
     def test_npm_missing_is_reported(self, root, monkeypatch):
         monkeypatch.setattr(core, "npm_executable", lambda: None)
         assert core.detect(root).npm_ok is False
@@ -205,7 +234,21 @@ class TestProcessWiring:
         assert captured["cmd"][1:4] == ["-m", "backend.cli", "serve"]
         assert captured["kw"]["cwd"] == str(root)
 
-    def test_frontend_command_runs_npm_in_frontend(self, root, monkeypatch):
+    def test_build_frontend_runs_production_build(self, root, monkeypatch):
+        captured = {}
+
+        def fake_run_step(cmd, cwd, log, stop=None):
+            captured["cmd"] = cmd
+            captured["cwd"] = cwd
+            return 0
+
+        monkeypatch.setattr(core, "run_step", fake_run_step)
+        monkeypatch.setattr(core, "npm_executable", lambda: "C:/node/npm.cmd")
+        assert core.build_frontend(root, lambda message: None) == 0
+        assert captured["cmd"] == ["C:/node/npm.cmd", "run", "build"]
+        assert captured["cwd"] == root / "frontend"
+
+    def test_frontend_command_runs_production_server(self, root, monkeypatch):
         captured = {}
 
         class FakePopen:
@@ -217,9 +260,43 @@ class TestProcessWiring:
             def poll(self):
                 return None
 
+        build = root / "frontend" / ".next" / "BUILD_ID"
+        build.parent.mkdir(parents=True)
+        build.write_text("build", encoding="utf-8")
         monkeypatch.setattr(core.subprocess, "Popen", FakePopen)
         monkeypatch.setattr(core.shutil, "which", lambda name: "C:/node/npm.cmd")
         core.start_frontend(root, log_path=root / "f.log")
         assert captured["cmd"][0].endswith("npm.cmd")
-        assert captured["cmd"][1:] == ["run", "dev"]
+        assert captured["cmd"][1:] == ["run", "start"]
         assert captured["kw"]["cwd"] == str(root / "frontend")
+
+    def test_frontend_start_requires_production_build(self, root):
+        with pytest.raises(RuntimeError, match="BUILD_ID"):
+            core.start_frontend(root, log_path=root / "f.log")
+
+
+class TestReadiness:
+    def test_wait_ready_rejects_foreign_backend(self, monkeypatch):
+        monkeypatch.setattr(core, "http_json", lambda *a, **k: {"name": "other-service"})
+        ok, message = core.wait_until_ready(Path("."), timeout=0.1)
+        assert not ok
+        assert "8000" in message and "nine-quarter" in message
+
+    def test_wait_ready_accepts_healthy_services(self, monkeypatch):
+        monkeypatch.setattr(
+            core, "http_json",
+            lambda *a, **k: {"name": "nine-quarter", "ready": True})
+        monkeypatch.setattr(core, "url_ok", lambda *a, **k: True)
+        ok, message = core.wait_until_ready(Path("."), timeout=0.1)
+        assert ok, message
+
+    def test_wait_ready_reports_child_exit(self, monkeypatch):
+        class Exited:
+            def poll(self):
+                return 1
+
+        monkeypatch.setattr(core, "http_json", lambda *a, **k: {})
+        ok, message = core.wait_until_ready(
+            Path("."), backend_proc=Exited(), timeout=0.1)
+        assert not ok
+        assert "后端" in message and "logs/launcher-backend.log" in message

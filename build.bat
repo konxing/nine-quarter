@@ -1,11 +1,11 @@
 @echo off
-rem One-shot setup: backend deps + frontend deps + build nine-quarter.exe
+rem One-shot setup: dependencies, tests, frontend production build, EXE packaging.
 rem After this finishes, double-click nine-quarter.exe to run the project.
 rem ASCII only on purpose: cmd.exe parses non-ASCII batch files unreliably.
 setlocal
 cd /d "%~dp0"
 
-echo [1/5] Python virtual environment
+echo [1/6] Python virtual environment
 if not exist ".venv\Scripts\python.exe" py -3 -m venv .venv 2>nul
 if not exist ".venv\Scripts\python.exe" python -m venv .venv
 if not exist ".venv\Scripts\python.exe" (
@@ -13,26 +13,38 @@ if not exist ".venv\Scripts\python.exe" (
   goto :fail
 )
 
-echo [2/5] Backend dependencies
+echo [2/6] Backend dependencies
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto :fail
 
-echo [3/5] PyInstaller
+echo [3/6] PyInstaller
 ".venv\Scripts\python.exe" -m pip install pyinstaller
 if errorlevel 1 goto :fail
 
-echo [4/5] Frontend dependencies
+echo [4/6] Backend tests
+".venv\Scripts\python.exe" -m pytest tests/ -q
+if errorlevel 1 goto :fail
+
+echo [5/6] Frontend dependencies and production build
 where npm >nul 2>nul
 if errorlevel 1 (
   echo ERROR: npm not found. Install Node.js 20/22 LTS from nodejs.org, then rerun.
   goto :fail
 )
 pushd frontend
-call npm install
+call npm ci
+if errorlevel 1 (
+  popd
+  goto :fail
+)
+call npm run build
+if errorlevel 1 (
+  popd
+  goto :fail
+)
 popd
-if errorlevel 1 goto :fail
 
-echo [5/5] Build nine-quarter.exe
+echo [6/6] Build nine-quarter.exe
 ".venv\Scripts\python.exe" build_exe.py
 if errorlevel 1 goto :fail
 

@@ -41,6 +41,7 @@ class App(tk.Tk):
         self._stop = threading.Event()
         self._backend = None
         self._frontend = None
+        self._service_watch_stop = threading.Event()
         self._status: core.Status | None = None
         self._step = 0
         self._build()
@@ -163,7 +164,8 @@ class App(tk.Tk):
     @staticmethod
     def _first_incomplete(st: core.Status) -> int:
         """引导直接停在第一个未完成的步骤，已完成的不再重复点。"""
-        if not (st.venv_python and st.python_deps and st.node_modules and st.npm_ok):
+        if not (st.venv_python and st.python_deps and st.node_modules and st.npm_ok
+                and st.frontend_build):
             return 0
         if st.bars <= 0:
             return 1
@@ -219,6 +221,7 @@ class App(tk.Tk):
             self._pill(box, "后端依赖", st.python_deps)
             self._pill(box, "Node.js / npm", st.npm_ok)
             self._pill(box, "前端依赖 node_modules", st.node_modules)
+            self._pill(box, "前端生产构建", st.frontend_build)
             if not st.npm_ok:
                 self._label(box, "未检测到 npm：请先安装 Node.js 20/22 LTS（nodejs.org），"
                                  "装完点「刷新状态」。", size=9, color=WARN).pack(anchor="w", pady=(8, 0))
@@ -259,6 +262,7 @@ class App(tk.Tk):
                         size=9, color=SUB).pack(anchor="w", pady=(2, 10))
             self._pill(box, "后端依赖", st.python_deps)
             self._pill(box, "前端依赖", st.node_modules)
+            self._pill(box, "前端生产构建", st.frontend_build)
             self._pill(box, "行情数据", st.bars > 0, f"{st.bars} 条")
             self._pill(box, "AI 配置", bool(st.ai.get("configured")),
                        st.ai.get("model") or "未配置")
@@ -291,10 +295,10 @@ class App(tk.Tk):
         box = tk.Frame(card, bg=CARD)
         box.pack(fill="x", padx=16, pady=14)
         self._label(box, "运行状态", size=13, bold=True).pack(anchor="w", pady=(0, 8))
-        self._pill(box, f"后端 :{core.BACKEND_PORT}", st.backend_open,
-                   "运行中" if st.backend_open else "未启动")
-        self._pill(box, f"前端 :{core.FRONTEND_PORT}", st.frontend_open,
-                   "运行中" if st.frontend_open else "未启动")
+        self._pill(box, f"后端 :{core.BACKEND_PORT}", st.backend_ready,
+                   "已就绪" if st.backend_ready else ("端口被占用" if st.backend_open else "未启动"))
+        self._pill(box, f"前端 :{core.FRONTEND_PORT}", st.frontend_ready,
+                   "已就绪" if st.frontend_ready else ("端口被占用" if st.frontend_open else "未启动"))
         self._pill(box, "AI 配置", bool(st.ai.get("configured")),
                    st.ai.get("model") or "未配置")
         self._pill(box, "行情数据", st.bars > 0, f"{st.bars} 条日线 / {st.stocks} 只")
@@ -370,8 +374,11 @@ class App(tk.Tk):
             log("安装后端依赖（pip install -r requirements.txt）…")
             if core.install_python_deps(self.root_dir, log, stop) != 0:
                 return -1
-            log("安装前端依赖（npm install）…")
-            return core.install_node_deps(self.root_dir, log, stop)
+            log("安装前端依赖（npm ci）…")
+            if core.install_node_deps(self.root_dir, log, stop) != 0:
+                return -1
+            log("构建前端生产版本（npm run build）…")
+            return core.build_frontend(self.root_dir, log, stop)
         self._run("环境准备", job, lambda rc: self._goto(1) if rc == 0 else None)
 
     def _task_data(self):
@@ -440,27 +447,82 @@ class App(tk.Tk):
 
     def _start_all(self):
         st = self._status
+        self._service_watch_stop.set()
+        self._service_watch_stop = threading.Event()
         try:
-            if not (st and st.backend_open):
+            if st and st.backend_ready:
+                self.log("后端已就绪，跳过启动。")
+            elif st and st.backend_open:
+                self.log("后端端口已占用，等待应用级健康校验。")
+            else:
                 self._backend = core.start_backend(
                     self.root_dir, self.root_dir / "logs" / "launcher-backend.log")
                 self.log(f"后端已启动（PID {self._backend.pid}），日志 logs/launcher-backend.log")
+            if st and st.frontend_ready:
+                self.log("前端已就绪，跳过启动。")
+            elif st and st.frontend_open:
+                self.log("前端端口已占用，等待页面健康校验。")
             else:
-                self.log("后端已在运行，跳过。")
-            if not (st and st.frontend_open):
                 self._frontend = core.start_frontend(
                     self.root_dir, self.root_dir / "logs" / "launcher-frontend.log")
                 self.log(f"前端已启动（PID {self._frontend.pid}），日志 logs/launcher-frontend.log")
-            else:
-                self.log("前端已在运行，跳过。")
         except Exception as e:  # noqa: BLE001
             messagebox.showerror("启动失败", str(e))
             return
-        self.log("前端首次编译需要几十秒，稍候再打开页面。")
+
+        self.log("等待后端健康检查与前端页面就绪…")
         self.after(1500, self.refresh_status)
-        self.after(12000, self._open_page)
+        backend_proc, frontend_proc = self._backend, self._frontend
+
+        def wait_ready():
+            ok, message = core.wait_until_ready(
+                self.root_dir, backend_proc, frontend_proc, timeout=60)
+            if ok:
+                self._ui_call(self._ready_opened)
+            else:
+                self._ui_call(lambda: self._service_failed(message))
+
+        threading.Thread(target=wait_ready, daemon=True).start()
+        self._watch_services()
+
+    def _ready_opened(self):
+        if self._service_watch_stop.is_set():
+            return
+        self.log("服务已就绪，打开页面。")
+        self.refresh_status()
+        self._open_page()
+
+    def _service_failed(self, message):
+        self.log(f"服务未就绪：{message}")
+        messagebox.showerror("服务未就绪", message)
+        self.refresh_status()
+
+    def _watch_services(self):
+        backend_proc, frontend_proc = self._backend, self._frontend
+        if backend_proc is None and frontend_proc is None:
+            return
+        stop = self._service_watch_stop
+
+        def watch():
+            while not stop.wait(2):
+                exited = []
+                if backend_proc is not None and backend_proc.poll() is not None:
+                    exited.append("后端")
+                if frontend_proc is not None and frontend_proc.poll() is not None:
+                    exited.append("前端")
+                if exited:
+                    message = f"{'、'.join(exited)}提前退出，请查看 logs/launcher-*.log"
+                    self._ui_call(lambda: self._service_exited(message))
+                    return
+
+        threading.Thread(target=watch, daemon=True).start()
+
+    def _service_exited(self, message):
+        self.log(message)
+        self.refresh_status()
 
     def _stop_all(self):
+        self._service_watch_stop.set()
         core.stop_process(self._backend)
         core.stop_process(self._frontend)
         self._backend = self._frontend = None
