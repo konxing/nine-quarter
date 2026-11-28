@@ -6,6 +6,7 @@
 import pytest
 
 from backend.ai_analysis.stock_pick import (
+    PickValidationError,
     build_payload,
     pick_stocks,
     validate_picks,
@@ -129,3 +130,15 @@ class TestPickStocks:
         assert res["market_comment"] == "震荡市精选"
         assert res["raw"] == {"picks": [_pick()], "market_comment": "震荡市精选"}
         assert len(client.calls) == 1
+
+    def test_validation_error_preserves_raw_output(self):
+        bad = _pick()
+        del bad["bull_logic"]
+        raw = {"picks": [bad], "market_comment": "原始输出"}
+        client = _StubClient(raw)
+
+        with pytest.raises(PickValidationError) as exc:
+            pick_stocks(client, {"candidates": [_cand()]}, [_cand()], max_weight=0.20)
+
+        assert exc.value.raw == raw
+        assert "bull_logic" in str(exc.value)

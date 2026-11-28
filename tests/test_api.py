@@ -70,6 +70,19 @@ class TestAPI:
         assert d["picks"][0]["outcomes"][0]["ret_pct"] == 10.0
         assert d["market_env"]["regime"] == "neutral"
 
+    def test_picks_exposes_latest_attempt_number(self, client):
+        conn = connect(settings.db_path)
+        conn.executemany(
+            "INSERT INTO decision_attempts(run_date,attempt_no,rule_version,screen_json,"
+            "input_json,input_sha256,status,created_at) VALUES "
+            "('2026-11-09',?,'v1','{}','{}','hash',?,'now')",
+            [(1, "failed"), (2, "ok")])
+        conn.commit()
+        conn.close()
+
+        data = client.get("/api/picks?date=2026-11-09").json()
+        assert data["attempt_no"] == 2
+
     def test_account_positions(self, client):
         d = client.get("/api/account").json()
         assert d["account"]["cash"] == 90000

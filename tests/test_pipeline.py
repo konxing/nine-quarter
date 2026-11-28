@@ -256,6 +256,14 @@ class TestEndToEndSimulation:
         assert r1["ai_status"] == "ok" and r1["picks"] == 1 and r1["orders"] == 1
         order = conn.execute("SELECT * FROM orders WHERE side='buy'").fetchone()
         assert order["status"] == "pending" and order["decision_date"] == "2026-11-10"
+        pick_id = conn.execute("SELECT id FROM picks WHERE run_date='2026-11-10'").fetchone()[0]
+        assert order["pick_id"] == pick_id
+        attempt = conn.execute(
+            "SELECT status,input_sha256,output_sha256 FROM decision_attempts "
+            "WHERE run_date='2026-11-10'").fetchone()
+        assert attempt["status"] == "ok"
+        assert len(attempt["input_sha256"]) == 64
+        assert len(attempt["output_sha256"]) == 64
 
         # 次日日线：开盘 10.2（涨停价 11.0 以内，非一字板）
         conn.execute(
@@ -297,6 +305,10 @@ class TestAIDegradation:
         dec = conn.execute("SELECT ai_status FROM daily_decisions").fetchone()
         assert dec["ai_status"] == "failed"
         assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+        attempt = conn.execute(
+            "SELECT status,error FROM decision_attempts WHERE run_date='2026-11-10'").fetchone()
+        assert attempt["status"] == "failed"
+        assert "AI 未配置" in attempt["error"]
         assert (tmp_path / "daily-2026-11-10.md").exists()
         # 量化复盘仍生成（AI 不可用降级）
         assert conn.execute("SELECT COUNT(*) n FROM reviews").fetchone()["n"] == 1

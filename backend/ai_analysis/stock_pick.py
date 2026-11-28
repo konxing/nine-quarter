@@ -14,6 +14,14 @@ MAX_FOCUS = 5
 MAX_BUY = 3
 
 
+class PickValidationError(ValueError):
+    """AI 输出校验失败，同时保留原始响应用于审计。"""
+
+    def __init__(self, message: str, raw):
+        super().__init__(message)
+        self.raw = raw
+
+
 def build_payload(prescreen: dict, news_by_code: dict, market_news: list,
                   holdings: list, max_weight: float) -> dict:
     """压缩候选信息，控制 Token。每只候选只带关键指标与相关消息。"""
@@ -104,6 +112,9 @@ def pick_stocks(client, payload: dict, candidates: list[dict],
                 max_weight: float) -> dict:
     """调用 AI 并校验。返回 {picks, market_comment, raw}。AIError 由调用方处理。"""
     raw = client.chat_json(PICK_SYSTEM, build_user_prompt(payload), retries=1)
-    result = validate_picks(raw, candidates, max_weight)
+    try:
+        result = validate_picks(raw, candidates, max_weight)
+    except ValueError as exc:
+        raise PickValidationError(str(exc), raw) from exc
     result["raw"] = raw
     return result

@@ -16,7 +16,8 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from .ai_analysis.client import AIClient, AIError
-from .ai_analysis.stock_pick import build_payload, pick_stocks
+from .ai_analysis.prompts import PICK_PROMPT_VERSION
+from .ai_analysis.stock_pick import PickValidationError, build_payload, pick_stocks
 from .config import Settings
 from .data_sources.baostock_source import BaoStockSource, DataSourceError
 from .data_sources.calendar import is_trading_day, prev_trading_day
@@ -30,6 +31,7 @@ from .data_sources.update import (
     update_indices,
 )
 from .data_sources.validate import check_coverage, check_indices
+from .migrations import SCHEMA_VERSION
 from .review.review_pipeline import run_review
 from .runtime.jobs import (
     JobHeartbeat,
@@ -39,6 +41,7 @@ from .runtime.jobs import (
     ensure_job_owner,
     finish_job,
 )
+from .runtime.provenance import record_decision_attempt
 from .screening.pipeline import run_prescreen
 from .simulation.account import ensure_account, get_account, get_positions, mark_to_market
 from .simulation.broker import create_order, process_pending_orders
@@ -107,11 +110,22 @@ def _save_picks(conn, run_date, result, model, ai_status) -> None:
             "bull_logic,bear_risks,horizon,buy_trigger,invalid_condition,edge_vs_peers,"
             "potential_level,suggested_weight,created_at) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now')) "
-            "ON CONFLICT(run_date,code) DO UPDATE SET action=excluded.action",
+            "ON CONFLICT(run_date,code) DO UPDATE SET name=excluded.name, "
+            "action=excluded.action, ref_price=excluded.ref_price, "
+            "ref_price_time=excluded.ref_price_time, reason=excluded.reason, "
+            "bull_logic=excluded.bull_logic, bear_risks=excluded.bear_risks, "
+            "horizon=excluded.horizon, buy_trigger=excluded.buy_trigger, "
+            "invalid_condition=excluded.invalid_condition, "
+            "edge_vs_peers=excluded.edge_vs_peers, "
+            "potential_level=excluded.potential_level, "
+            "suggested_weight=excluded.suggested_weight",
             (run_date, p["code"], p["name"], p["action"], p["ref_price"],
              p["ref_price_time"], p["reason"], p["bull_logic"], p["bear_risks"],
              p["horizon"], p["buy_trigger"], p["invalid_condition"], p["edge_vs_peers"],
              p["potential_level"], p["suggested_weight"]))
+        p["id"] = conn.execute(
+            "SELECT id FROM picks WHERE run_date=? AND code=?",
+            (run_date, p["code"])).fetchone()["id"]
     conn.commit()
 
 
@@ -207,24 +221,46 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
 
         # 6 AI 选股 + 次日订单
         ai_status = "ok"
+        ai_error = ""
         result = {"picks": [], "market_comment": "", "raw": {}}
+        holdings_summary = [
+            {"code": c, "weight": round(p["cost_amount"] / snap["total_assets"], 4)}
+            for c, p in get_positions(conn).items()]
+        payload = build_payload(screen, news_by_code, market_news,
+                                holdings_summary, cfg.max_position_weight)
         if client is None:
             ai_status = "failed"
-            result["market_comment"] = "AI 未配置（需 AI_MODEL），当日不产生选股"
+            ai_error = "AI 未配置（需 AI_MODEL）"
+            result["market_comment"] = f"{ai_error}，当日不产生选股"
         else:
             try:
-                holdings_summary = [
-                    {"code": c, "weight": round(p["cost_amount"] / snap["total_assets"], 4)}
-                    for c, p in get_positions(conn).items()]
-                payload = build_payload(screen, news_by_code, market_news,
-                                        holdings_summary, cfg.max_position_weight)
                 result = pick_stocks(client, payload, screen["candidates"],
                                      cfg.max_position_weight)
+            except PickValidationError as e:
+                ai_status = "failed"
+                ai_error = str(e)
+                result["raw"] = e.raw
+                result["market_comment"] = f"AI 选股失败：{e}"
+                log.warning("AI 选股失败 %s: %s", target, e)
             except (AIError, ValueError) as e:
                 ai_status = "failed"
+                ai_error = str(e)
                 result["market_comment"] = f"AI 选股失败：{e}"
                 log.warning("AI 选股失败 %s: %s", target, e)
         ensure_job_owner(conn, "daily", today, owner)
+        record_decision_attempt(conn, {
+            "run_date": target,
+            "rule_version": screen["rule_version"],
+            "model": cfg.ai_model,
+            "prompt_version": PICK_PROMPT_VERSION,
+            "schema_version": SCHEMA_VERSION,
+            "ai_temperature": cfg.ai_temperature,
+            "screen": screen,
+            "input": payload,
+            "raw_output": result.get("raw", {}),
+            "status": ai_status,
+            "error": ai_error,
+        })
         _save_picks(conn, target, result, cfg.ai_model, ai_status)
 
         created_orders = []
@@ -242,7 +278,7 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
                 if plan:
                     oid = create_order(conn, target, plan["code"], plan["name"], "buy",
                                        plan["target_weight"], plan["planned_shares"],
-                                       plan["ref_price"], plan["reason"])
+                                       plan["ref_price"], plan["reason"], pick_id=p["id"])
                     created_orders.append(oid)
 
         ensure_job_owner(conn, "daily", today, owner)

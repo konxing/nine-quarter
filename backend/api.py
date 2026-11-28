@@ -77,12 +77,16 @@ def picks(date: str | None = None):
         dec = conn.execute("SELECT * FROM daily_decisions WHERE run_date=?", (date,)).fetchone()
         screen = conn.execute("SELECT market_env,candidates,rule_version FROM screen_runs "
                               "WHERE run_date=?", (date,)).fetchone()
+        attempt = conn.execute(
+            "SELECT attempt_no FROM decision_attempts WHERE run_date=? "
+            "ORDER BY attempt_no DESC LIMIT 1", (date,)).fetchone()
         return {
             "date": date, "picks": ps,
             "decision": dict(dec) if dec else None,
             "market_env": json.loads(screen["market_env"]) if screen else None,
             "rule_version": screen["rule_version"] if screen else None,
             "candidate_count": len(json.loads(screen["candidates"])) if screen else 0,
+            "attempt_no": attempt["attempt_no"] if attempt else None,
         }
     finally:
         conn.close()

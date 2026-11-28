@@ -23,7 +23,8 @@ log = logging.getLogger("nine-quarter.broker")
 
 def create_order(conn: sqlite3.Connection, decision_date: str, code: str,
                  name: str, side: str, target_weight: float,
-                 planned_shares: int, ref_price: float, reason: str) -> int:
+                 planned_shares: int, ref_price: float, reason: str,
+                 pick_id: int | None = None, commit: bool = True) -> int:
     # 幂等：同一决策日、同一股票、同一方向只允许一张订单。
     existing = conn.execute(
         "SELECT id FROM orders WHERE decision_date=? AND code=? AND side=? "
@@ -38,11 +39,12 @@ def create_order(conn: sqlite3.Connection, decision_date: str, code: str,
         return pending["id"]
     cur = conn.execute(
         "INSERT INTO orders(decision_date,code,name,side,status,target_weight,"
-        "planned_shares,ref_price,reason,created_at,updated_at) "
-        "VALUES (?,?,?,?, 'pending',?,?,?,?,datetime('now'),datetime('now'))",
+        "planned_shares,ref_price,reason,pick_id,created_at,updated_at) "
+        "VALUES (?,?,?,?, 'pending',?,?,?,?,?,datetime('now'),datetime('now'))",
         (decision_date, code, name, side, target_weight, planned_shares,
-         ref_price, reason))
-    conn.commit()
+         ref_price, reason, pick_id))
+    if commit:
+        conn.commit()
     return cur.lastrowid
 
 
