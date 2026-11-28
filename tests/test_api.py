@@ -62,6 +62,65 @@ class TestAPI:
         assert d["active_stocks"] == 1
         assert "ai_configured" in d
 
+    def test_health_contract(self, client):
+        from backend.main import app
+
+        response = client.get("/api/health")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["name"] == "nine-quarter"
+        assert data["version"] == "3.0.0"
+        assert data["schema_version"] == 3
+        assert data["database"] == "ok"
+        assert data["latest_bar_date"] == "2026-11-09"
+        assert data["active_job"] is None
+        assert data["ready"] is True
+        assert app.version == "3.0.0"
+
+    def test_health_reports_active_lease(self, client):
+        from datetime import datetime, timedelta, timezone
+        from backend.pipeline import beijing_today
+
+        today = beijing_today()
+        lease_until = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        conn = connect(settings.db_path)
+        conn.execute(
+            "INSERT INTO job_runs(job_name,biz_date,started_at,status,owner,lease_until) "
+            "VALUES ('daily',?,datetime('now'),'running','worker',?)", (today, lease_until))
+        conn.commit()
+        conn.close()
+
+        active = client.get("/api/health").json()["active_job"]
+        assert active["job_name"] == "daily"
+        assert active["biz_date"] == today
+
+    def test_status_reports_version_and_missing_decision_dates(self, client):
+        conn = connect(settings.db_path)
+        conn.executemany("INSERT INTO trade_calendar VALUES (?,1)",
+                         [("2026-11-09",), ("2026-11-10",)])
+        conn.execute(
+            "INSERT INTO daily_bars(code,date,close,trade_status) "
+            "VALUES ('sh.600000','2026-11-10',11.5,1)")
+        conn.commit()
+        conn.close()
+
+        data = client.get("/api/status").json()
+        assert data["version"] == "3.0.0"
+        assert data["schema_version"] == 3
+        assert data["missing_decision_dates"] == ["2026-11-10"]
+
+    def test_history_returns_corresponding_review_date(self, client):
+        conn = connect(settings.db_path)
+        conn.execute(
+            "INSERT INTO reviews(review_date,target_date,ai_status,quant_json,created_at) "
+            "VALUES ('2026-11-10','2026-11-09','ok','{}','now')")
+        conn.commit()
+        conn.close()
+
+        item = client.get("/api/history").json()["history"][0]
+        assert item["run_date"] == "2026-11-09"
+        assert item["review_date"] == "2026-11-10"
+
     def test_picks_latest_with_outcomes(self, client):
         r = client.get("/api/picks")
         d = r.json()

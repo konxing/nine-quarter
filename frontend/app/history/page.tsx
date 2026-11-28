@@ -89,10 +89,14 @@ export default function HistoryPage() {
                           ? fmtPctFraction(h.account.max_drawdown, false)
                           : DASH}
                       </td>
-                      <td>
-                        <Link href={`/review?date=${encodeURIComponent(h.run_date)}`}>
-                          查看复盘
-                        </Link>
+                      <td onClick={(event) => event.stopPropagation()}>
+                        {h.review_date ? (
+                          <Link href={`/review?date=${encodeURIComponent(h.review_date)}`}>
+                            查看复盘
+                          </Link>
+                        ) : (
+                          <span className="hint">待复盘</span>
+                        )}
                       </td>
                     </tr>
                   ))}

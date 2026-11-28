@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -18,7 +19,9 @@ from .ai_config import (
 )
 from .config import settings
 from .db import connect
+from .migrations import SCHEMA_VERSION
 from .runtime.jobs import active_job
+from .version import APP_VERSION
 
 router = APIRouter(prefix="/api")
 _job_lock = threading.Lock()
@@ -30,6 +33,37 @@ def _conn() -> sqlite3.Connection:
 
 def _rows(conn, q, params=()) -> list[dict]:
     return [dict(r) for r in conn.execute(q, params)]
+
+
+@router.get("/health")
+def health():
+    conn = _conn()
+    try:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("SELECT 1")
+            conn.rollback()
+            database = "ok"
+        except sqlite3.Error:
+            database = "error"
+        schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        latest_bar = conn.execute("SELECT MAX(date) FROM daily_bars").fetchone()[0]
+        active = conn.execute(
+            "SELECT job_name,biz_date,status,started_at FROM job_runs "
+            "WHERE status='running' AND lease_until>? "
+            "ORDER BY started_at DESC LIMIT 1",
+            (datetime.now(timezone.utc).isoformat(),)).fetchone()
+        ready = database == "ok" and schema_version == SCHEMA_VERSION and latest_bar is not None
+        payload = {
+            "name": "nine-quarter", "version": APP_VERSION,
+            "schema_version": schema_version, "database": database,
+            "latest_bar_date": latest_bar,
+            "active_job": dict(active) if active else None,
+            "ready": ready,
+        }
+        return payload if database == "ok" else (payload, 503)
+    finally:
+        conn.close()
 
 
 @router.get("/status")
@@ -48,7 +82,17 @@ def status():
         snap = conn.execute(
             "SELECT * FROM account_daily ORDER BY date DESC LIMIT 1").fetchone()
         ai_configured = bool(settings.ai_base_url and settings.ai_api_key and settings.ai_model)
+        missing_dates = []
+        if latest_bar:
+            missing_dates = [r["date"] for r in conn.execute(
+                "SELECT date FROM trade_calendar c WHERE c.is_trading_day=1 "
+                "AND c.date<=? AND NOT EXISTS "
+                "(SELECT 1 FROM daily_decisions d WHERE d.run_date=c.date) "
+                "ORDER BY c.date DESC LIMIT 10", (latest_bar,))]
+        schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
         return {
+            "version": APP_VERSION, "schema_version": schema_version,
+            "missing_decision_dates": missing_dates,
             "counts": counts, "latest_bar_date": latest_bar, "active_stocks": active,
             "jobs": jobs, "ai_configured": ai_configured, "ai_model": settings.ai_model,
             "account": dict(acc) if acc else None,
@@ -198,6 +242,10 @@ def history(limit: int = 60):
             snap = conn.execute("SELECT total_assets,cum_return,max_drawdown FROM account_daily "
                                 "WHERE date=?", (d["run_date"],)).fetchone()
             d["account"] = dict(snap) if snap else None
+            review = conn.execute(
+                "SELECT review_date FROM reviews WHERE target_date=? "
+                "ORDER BY review_date DESC LIMIT 1", (d["run_date"],)).fetchone()
+            d["review_date"] = review["review_date"] if review else None
         return {"history": decisions}
     finally:
         conn.close()

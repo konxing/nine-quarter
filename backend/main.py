@@ -17,6 +17,7 @@ from .db import connect, init_db
 from .logging_setup import setup_logging
 from .scheduler.jobs import shutdown_scheduler, start_scheduler
 from .simulation.account import ensure_account
+from .version import APP_VERSION
 
 log = logging.getLogger("nine-quarter.main")
 
@@ -39,7 +40,7 @@ async def lifespan(app: FastAPI):
     shutdown_scheduler()
 
 
-app = FastAPI(title="nine-quarter", version="2.0", lifespan=lifespan)
+app = FastAPI(title="nine-quarter", version=APP_VERSION, lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3100", "http://127.0.0.1:3100"],
@@ -52,4 +53,5 @@ app.include_router(router)
 
 @app.get("/")
 def root():
-    return {"name": "nine-quarter", "docs": "/docs", "api": "/api/status"}
+    return {"name": "nine-quarter", "version": APP_VERSION,
+            "docs": "/docs", "api": "/api/status"}

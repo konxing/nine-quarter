@@ -81,6 +81,9 @@ export interface AccountSnapshot {
 }
 
 export interface StatusResponse {
+  version: string;
+  schema_version: number;
+  missing_decision_dates: string[];
   counts: {
     stocks: number;
     daily_bars: number;
@@ -154,6 +157,7 @@ export interface PicksResponse {
   market_env: MarketEnv | null;
   rule_version?: string | null;
   candidate_count?: number;
+  attempt_no?: number | null;
 }
 
 export const getPicks = (date?: string | null) =>
@@ -311,6 +315,7 @@ export interface HistoryItem {
   ai_status: "ok" | "failed" | string;
   market_comment: string;
   created_at: string;
+  review_date: string | null;
   pick_count: number;
   buy_count: number;
   account: {
