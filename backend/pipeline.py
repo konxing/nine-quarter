@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import logging
 import sqlite3
+import uuid
 from zoneinfo import ZoneInfo
 
 from .ai_analysis.client import AIClient, AIError
@@ -30,6 +31,14 @@ from .data_sources.update import (
 )
 from .data_sources.validate import check_coverage
 from .review.review_pipeline import run_review
+from .runtime.jobs import (
+    JobHeartbeat,
+    LeaseLostError,
+    acquire_job,
+    database_path,
+    ensure_job_owner,
+    finish_job,
+)
 from .screening.pipeline import run_prescreen
 from .simulation.account import ensure_account, get_account, get_positions, mark_to_market
 from .simulation.broker import create_order, process_pending_orders
@@ -57,22 +66,6 @@ def make_client(cfg: Settings) -> AIClient | None:
 def _cost_kwargs(cfg: Settings) -> dict:
     return dict(commission_rate=cfg.commission_rate, min_commission=cfg.min_commission,
                 stamp_tax_rate=cfg.stamp_tax_rate, transfer_fee_rate=cfg.transfer_fee_rate)
-
-
-def _job_start(conn, name, biz_date) -> None:
-    conn.execute(
-        "INSERT INTO job_runs(job_name,biz_date,started_at,status) "
-        "VALUES (?,?,datetime('now'),'running') "
-        "ON CONFLICT(job_name,biz_date) DO UPDATE SET started_at=excluded.started_at, "
-        "status='running', finished_at='', message=''", (name, biz_date))
-    conn.commit()
-
-
-def _job_end(conn, name, biz_date, status, message="") -> None:
-    conn.execute(
-        "UPDATE job_runs SET status=?, finished_at=datetime('now'), message=? "
-        "WHERE job_name=? AND biz_date=?", (status, message[:1000], name, biz_date))
-    conn.commit()
 
 
 def _bars_on(conn, date, codes=None) -> dict[str, dict]:
@@ -139,6 +132,13 @@ def _update_market_data(conn: sqlite3.Connection, cfg: Settings, today: str) -> 
     return target
 
 
+def _finish_leased_job(conn, name, biz_date, owner, status, message=""):
+    try:
+        finish_job(conn, name, biz_date, owner, status, message)
+    except LeaseLostError as e:
+        log.warning("任务结束时租约已丢失，不覆盖新执行者：%s", e)
+
+
 def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
               client: AIClient | None = None) -> dict:
     today = today or beijing_today()
@@ -166,11 +166,16 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
         if not (ai_failed and make_client(cfg) is not None):
             return {"status": "skipped", "reason": "当日已完成", "date": today}
 
-    _job_start(conn, "daily", today)
+    owner = uuid.uuid4().hex
+    if not acquire_job(conn, "daily", today, owner):
+        return {"status": "skipped", "reason": "任务正在运行", "date": today}
+    heartbeat = JobHeartbeat(database_path(conn), "daily", today, owner).start()
     client = client if client is not None else make_client(cfg)
     try:
+        ensure_job_owner(conn, "daily", today, owner)
         # 1 行情更新与覆盖率校验
         target = _update_market_data(conn, cfg, today)
+        ensure_job_owner(conn, "daily", today, owner)
 
         # 2 撮合昨日订单（今日开盘价，无未来价格）
         pending_codes = [r["code"] for r in conn.execute(
@@ -216,6 +221,7 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
                 ai_status = "failed"
                 result["market_comment"] = f"AI 选股失败：{e}"
                 log.warning("AI 选股失败 %s: %s", target, e)
+        ensure_job_owner(conn, "daily", today, owner)
         _save_picks(conn, target, result, cfg.ai_model, ai_status)
 
         created_orders = []
@@ -236,6 +242,7 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
                                        plan["ref_price"], plan["reason"])
                     created_orders.append(oid)
 
+        ensure_job_owner(conn, "daily", today, owner)
         # 7 复盘昨日决策
         prev = prev_trading_day(conn, target)
         review_status = None
@@ -246,20 +253,22 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
         # 8 日报
         _write_daily_report(conn, cfg, target, screen, result, ai_status, snap,
                             fill_events, created_orders, review_status)
-        _job_end(conn, "daily", target, "success",
-                 f"picks={len(result['picks'])} orders={len(created_orders)} ai={ai_status}")
+        finish_job(conn, "daily", target, owner, "success",
+                   f"picks={len(result['picks'])} orders={len(created_orders)} ai={ai_status}")
         return {"status": "success", "date": target, "ai_status": ai_status,
                 "picks": len(result["picks"]), "orders": len(created_orders),
                 "fills": len(fill_events), "review": review_status,
                 "total_assets": snap["total_assets"]}
     except DataNotReadyError as e:
-        _job_end(conn, "daily", today, "data_not_ready", str(e))
+        _finish_leased_job(conn, "daily", today, owner, "data_not_ready", str(e))
         log.warning("数据未就绪 %s: %s", today, e)
         raise
     except Exception as e:
-        _job_end(conn, "daily", today, "failed", str(e))
+        _finish_leased_job(conn, "daily", today, owner, "failed", str(e))
         log.exception("每日流程失败 %s", today)
         raise
+    finally:
+        heartbeat.stop()
 
 
 class _NoAIClient:
@@ -302,8 +311,12 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
             return {"status": "skipped", "reason": "非交易日"}
     except ValueError:
         return {"status": "skipped", "reason": "日历未覆盖"}
-    _job_start(conn, "morning", today)
+    owner = uuid.uuid4().hex
+    if not acquire_job(conn, "morning", today, owner):
+        return {"status": "skipped", "reason": "任务正在运行", "date": today}
+    heartbeat = JobHeartbeat(database_path(conn), "morning", today, owner).start()
     try:
+        ensure_job_owner(conn, "morning", today, owner)
         pending = conn.execute(
             "SELECT DISTINCT code FROM orders WHERE status='pending' AND decision_date<?",
             (today,)).fetchall()
@@ -318,14 +331,17 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
                 "low": rt.get("low") or latest, "close": latest,
                 "preclose": rt["preclose"], "volume": 1, "trade_status": 1, "is_st": 0,
             }
+        ensure_job_owner(conn, "morning", today, owner)
         events = process_pending_orders(
             conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
             price_source="realtime_snapshot",
             max_position_weight=cfg.max_position_weight)
         log.info("上午撮合 %s：%d 笔", today, len(events))
-        _job_end(conn, "morning", today, "success", f"fills={len(events)}")
+        finish_job(conn, "morning", today, owner, "success", f"fills={len(events)}")
         return {"status": "success", "date": today, "fills": len(events)}
     except Exception as e:
-        _job_end(conn, "morning", today, "failed", str(e))
+        _finish_leased_job(conn, "morning", today, owner, "failed", str(e))
         log.exception("上午撮合失败 %s", today)
         raise
+    finally:
+        heartbeat.stop()

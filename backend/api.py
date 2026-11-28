@@ -18,6 +18,7 @@ from .ai_config import (
 )
 from .config import settings
 from .db import connect
+from .runtime.jobs import active_job
 
 router = APIRouter(prefix="/api")
 _job_lock = threading.Lock()
@@ -277,6 +278,15 @@ def run_job(job: str = "daily"):
     """手动触发（运维/测试用）。后台线程执行，立即返回；状态见 /api/status。"""
     if job not in ("daily", "morning"):
         raise HTTPException(400, "job 须为 daily 或 morning")
+    from .pipeline import beijing_today
+
+    today = beijing_today()
+    conn = _conn()
+    try:
+        if active_job(conn, job, today):
+            raise HTTPException(409, "已有任务在运行")
+    finally:
+        conn.close()
     if not _job_lock.acquire(blocking=False):
         raise HTTPException(409, "已有任务在运行")
 

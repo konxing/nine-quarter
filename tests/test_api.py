@@ -142,5 +142,22 @@ class TestAPI:
         assert d["decision"]["ai_status"] == "failed"
         assert d["market_env"]["regime"] == "weak"
 
+    def test_run_job_rejects_active_database_lease(self, client):
+        from datetime import datetime, timedelta, timezone
+        from backend.pipeline import beijing_today
+
+        today = beijing_today()
+        lease_until = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        conn = connect(settings.db_path)
+        conn.execute(
+            "INSERT INTO job_runs(job_name,biz_date,started_at,status,owner,lease_until) "
+            "VALUES ('daily',?,datetime('now'),'running','worker',?)", (today, lease_until))
+        conn.commit()
+        conn.close()
+
+        response = client.post("/api/jobs/run?job=daily")
+        assert response.status_code == 409
+        assert "任务" in response.json()["detail"]
+
     def test_run_job_invalid(self, client):
         assert client.post("/api/jobs/run?job=bad").status_code == 400

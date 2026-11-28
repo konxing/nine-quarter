@@ -132,6 +132,23 @@ class TestGates:
         assert called["n"] == 0
 
 
+    def test_running_lease_skips_without_market_update(self, conn, cfg, monkeypatch):
+        from backend.runtime.jobs import acquire_job
+
+        acquire_job(conn, "daily", "2026-11-10", "other-worker")
+        called = {"n": 0}
+
+        def _upd(conn, cfg, today):
+            called["n"] += 1
+            return today
+
+        monkeypatch.setattr(pipeline, "_update_market_data", _upd)
+        res = run_daily(conn, cfg, today="2026-11-10")
+
+        assert res == {"status": "skipped", "reason": "任务正在运行", "date": "2026-11-10"}
+        assert called["n"] == 0
+
+
 class TestMorning:
     def test_fills_pending_at_realtime_snapshot(self, conn, cfg, monkeypatch):
         """上午任务用实时快照价撮合昨日订单（价格来源 realtime_snapshot）。"""

@@ -5,13 +5,18 @@
 """
 from __future__ import annotations
 
+import datetime as dt
 import logging
+import threading
+from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from ..config import Settings
+from ..data_sources.calendar import is_trading_day
 from ..db import connect, init_db
+from ..runtime.jobs import active_job
 from ..simulation.account import ensure_account
 
 log = logging.getLogger("nine-quarter.scheduler")
@@ -42,6 +47,47 @@ def _morning_safe(cfg: Settings) -> None:
         conn.close()
 
 
+def should_catchup(conn, cfg: Settings, now: dt.datetime | None = None) -> bool:
+    """Only the current trading day may be caught up after the first daily slot."""
+    tz = ZoneInfo(cfg.timezone)
+    now = now or dt.datetime.now(tz)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=tz)
+    today = now.date().isoformat()
+    first_slot = cfg.daily_times.split(",")[0].strip()
+    if not first_slot or now.strftime("%H:%M") < first_slot:
+        return False
+    try:
+        if not is_trading_day(conn, today):
+            return False
+    except ValueError:
+        return False
+    if active_job(conn, "daily", today):
+        return False
+    row = conn.execute(
+        "SELECT status FROM job_runs WHERE job_name='daily' AND biz_date=?",
+        (today,)).fetchone()
+    if row is not None and row["status"] == "success":
+        prev = conn.execute(
+            "SELECT ai_status FROM daily_decisions WHERE run_date=?", (today,)).fetchone()
+        ai_failed = prev is not None and prev["ai_status"] != "ok"
+        if not (ai_failed and cfg.ai_base_url and cfg.ai_api_key and cfg.ai_model):
+            return False
+    return True
+
+
+def schedule_startup_catchup(cfg: Settings) -> bool:
+    conn = connect(cfg.db_path)
+    try:
+        if not should_catchup(conn, cfg):
+            return False
+    finally:
+        conn.close()
+    threading.Thread(target=_daily_safe, args=[cfg], daemon=True).start()
+    log.info("启动补跑当前交易日未完成流程")
+    return True
+
+
 def start_scheduler(cfg: Settings) -> BackgroundScheduler:
     global _scheduler
     if _scheduler is not None:
@@ -70,6 +116,7 @@ def start_scheduler(cfg: Settings) -> BackgroundScheduler:
             misfire_grace_time=1800)
     sched.start()
     _scheduler = sched
+    schedule_startup_catchup(cfg)
     log.info("调度器已启动：上午 %s，盘后 %s（%s）",
              cfg.morning_time, cfg.daily_times, cfg.timezone)
     return sched
