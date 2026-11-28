@@ -6,8 +6,7 @@ import pytest
 from backend.db import SCHEMA
 from backend.review.review_pipeline import run_review
 from backend.review.tracker import update_position_outcomes
-from backend.simulation.account import ensure_account, record_buy
-from backend.simulation.rules import trade_costs
+from backend.simulation.account import ensure_account
 
 
 @pytest.fixture
@@ -21,7 +20,10 @@ def conn():
                    ("2026-11-08", 0), ("2026-11-09", 1), ("2026-11-10", 1)])
     c.execute("INSERT INTO stocks(code,code_num,name,industry,type,status,updated_at) "
               "VALUES ('sh.600000','600000','浦发','银行','1','1','now')")
-    record_buy(c, "sh.600000", "2026-11-06", 1000, 10.0, trade_costs(10000, "buy"))
+    c.execute(
+        "INSERT INTO trades(order_id,code,side,trade_date,price,shares,amount,"
+        "commission,stamp_tax,transfer_fee,created_at) "
+        "VALUES (0,'sh.600000','buy','2026-11-06',10.0,1000,10000,5,0,0.1,'now')")
     c.execute("INSERT INTO daily_bars(code,date,close,trade_status) "
               "VALUES ('sh.600000','2026-11-09',11.0,1)")
     c.execute("INSERT INTO daily_bars(code,date,close,trade_status) "

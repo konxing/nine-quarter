@@ -6,8 +6,8 @@ import pytest
 from backend.ai_analysis.client import AIError
 from backend.db import SCHEMA
 from backend.review.review_pipeline import build_quant_summary, run_review
-from backend.simulation.account import ensure_account, record_buy
-from backend.simulation.rules import trade_costs
+from backend.simulation.account import ensure_account
+from backend.simulation.broker import create_order
 
 
 @pytest.fixture
@@ -22,7 +22,13 @@ def conn():
               "VALUES ('2026-11-06','ok','now')")
     c.execute("INSERT INTO picks(run_date,code,name,action,ref_price,reason,created_at) "
               "VALUES ('2026-11-06','sh.600000','浦发','buy_candidate',10.0,'看好','now')")
-    record_buy(c, "sh.600000", "2026-11-06", 1000, 10.0, trade_costs(10000, "buy"))
+    buy = create_order(c, "2026-11-06", "sh.600000", "浦发", "buy",
+                       0.1, 1000, 10.0, "推荐", pick_id=1)
+    c.execute(
+        "INSERT INTO trades(order_id,code,side,trade_date,price,shares,amount,"
+        "commission,stamp_tax,transfer_fee,created_at) "
+        "VALUES (?,'sh.600000','buy','2026-11-09',10.0,1000,10000,5,0,0.1,'now')",
+        (buy,))
     c.execute("INSERT INTO daily_bars(code,date,close,trade_status) "
               "VALUES ('sh.600000','2026-11-09',11.0,1)")
     c.execute("INSERT INTO index_bars(code,date,close) VALUES ('sh.000300','2026-11-09',4000)")
@@ -63,21 +69,27 @@ class TestQuantSummary:
         assert q["holdings"][0]["latest_price"] == 11.0
         assert "account" in q
 
-    def test_pick_without_next_day_fill_is_not_bought(self, conn):
-        """买入发生在决策日、不在（决策日, 评估日] 窗口：账户口径应为未买入。"""
+    def test_pick_with_linked_order_but_no_fill_is_not_bought(self, conn):
+        """已关联订单但尚未成交时，应明确标记未成交，而不是旧数据无法归因。"""
+        conn.execute("DELETE FROM trades")
+        conn.commit()
         q = build_quant_summary(conn, "2026-11-06", "2026-11-09")
-        assert q["picks"][0]["account_view"] == {"bought": False}
+        assert q["picks"][0]["account_view"] == {
+            "bought": False, "attribution": "no_fill"}
 
     def test_account_view_uses_real_fill_price_with_fees(self, conn):
         """账户可实现收益按次日真实成交价与费用计算，而非收盘价口径。"""
+        conn.execute("DELETE FROM trades")
         conn.execute(
             "INSERT INTO trades(order_id,code,side,trade_date,price,shares,amount,"
             "commission,stamp_tax,transfer_fee,created_at) "
-            "VALUES (0,'sh.600000','buy','2026-11-09',10.5,1000,10500,5,0,0.1,'now')")
+            "SELECT id,'sh.600000','buy','2026-11-09',10.5,1000,10500,5,0,0.1,'now' "
+            "FROM orders WHERE side='buy'")
         conn.commit()
         q = build_quant_summary(conn, "2026-11-06", "2026-11-09")
         av = q["picks"][0]["account_view"]
         assert av["bought"] is True
+        assert av["attribution"] == "exact"
         assert av["fill_price"] == 10.5
         assert av["unit_cost"] == pytest.approx(10.5051, abs=1e-4)  # 含费用
         assert av["shares"] == 1000
@@ -101,10 +113,12 @@ class TestRunReview:
 
     def test_report_shows_account_basis_beside_close_basis(self, conn, tmp_path):
         """复盘报告应同时给收盘价口径与账户成交价口径，避免把账面涨幅当成可实现收益。"""
+        conn.execute("DELETE FROM trades")
         conn.execute(
             "INSERT INTO trades(order_id,code,side,trade_date,price,shares,amount,"
             "commission,stamp_tax,transfer_fee,created_at) "
-            "VALUES (0,'sh.600000','buy','2026-11-09',10.5,1000,10500,5,0,0.1,'now')")
+            "SELECT id,'sh.600000','buy','2026-11-09',10.5,1000,10500,5,0,0.1,'now' "
+            "FROM orders WHERE side='buy'")
         conn.commit()
         res = run_review(conn, _Stub(_REVIEW), "2026-11-09", "2026-11-06", tmp_path)
         assert "账户口径" in res["report_md"]
@@ -116,14 +130,15 @@ class TestRunReview:
         r = conn.execute("SELECT * FROM reviews").fetchone()
         assert r["ai_status"] == "failed"
         assert conn.execute("SELECT COUNT(*) n FROM suggestions").fetchone()["n"] == 0
-        assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+        assert conn.execute("SELECT COUNT(*) n FROM orders WHERE side='sell'").fetchone()["n"] == 0
         assert (tmp_path / "2026-11-09.md").exists()  # 量化报告仍生成
 
     def test_advice_for_non_holding_ignored(self, conn, tmp_path):
         review = dict(_REVIEW, position_advice=[
             {"code": "sz.999999", "action": "sell", "reason": "x"}])
-        run_review(conn, _Stub(review), "2026-11-09", "2026-11-06", tmp_path)
-        assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+        res = run_review(conn, _Stub(review), "2026-11-09", "2026-11-06", tmp_path)
+        assert res["ai_status"] == "failed"
+        assert conn.execute("SELECT COUNT(*) n FROM orders WHERE side='sell'").fetchone()["n"] == 0
 
     def test_idempotent_review(self, conn, tmp_path):
         run_review(conn, _Stub(_REVIEW), "2026-11-09", "2026-11-06", tmp_path)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 PICK_PROMPT_VERSION = "pick-v3"
+REVIEW_PROMPT_VERSION = "review-v3"
 
 PICK_SYSTEM = """你是一名严谨的 A 股短线研究助手，研究周期为 1～5 个交易日。
 你的任务：在 Python 已初筛出的候选股票中做横向比较，选出值得重点关注的股票。
