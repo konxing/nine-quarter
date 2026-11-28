@@ -8,6 +8,8 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+from .migrations import SCHEMA_VERSION, V3_SCHEMA, migrate_database
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stocks (
     code TEXT PRIMARY KEY,
@@ -133,7 +135,8 @@ CREATE TABLE IF NOT EXISTS orders (
     reason TEXT DEFAULT '',
     wait_days INTEGER DEFAULT 0,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    pick_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS trades (
@@ -230,6 +233,10 @@ CREATE TABLE IF NOT EXISTS job_runs (
     finished_at TEXT DEFAULT '',
     status TEXT NOT NULL DEFAULT 'running',
     message TEXT DEFAULT '',
+    owner TEXT DEFAULT '',
+    lease_until TEXT DEFAULT '',
+    heartbeat_at TEXT DEFAULT '',
+    attempt INTEGER NOT NULL DEFAULT 0,
     UNIQUE(job_name, biz_date)
 );
 
@@ -246,6 +253,9 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+""" + V3_SCHEMA + f"""
+
+PRAGMA user_version = {SCHEMA_VERSION};
 """
 
 
@@ -260,6 +270,7 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
 def init_db(db_path: Path | str) -> None:
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    migrate_database(db_path)
     conn = connect(db_path)
     try:
         conn.executescript(SCHEMA)
