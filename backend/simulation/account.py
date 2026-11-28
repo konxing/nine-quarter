@@ -1,7 +1,7 @@
 """模拟账户与持仓：现金、批次成本（FIFO）、T+1 可卖、每日估值与回撤。
 
 Python 负责全部数值计算。持仓按买入批次记录以精确执行 T+1 与成本核算。
-所有变更在调用方事务内进行；这里每个函数自行 commit 以便独立使用与测试。
+买入、卖出不在函数内提交，由调用方事务统一提交或回滚。
 """
 from __future__ import annotations
 
@@ -59,7 +59,6 @@ def record_buy(conn: sqlite3.Connection, code: str, date: str, shares: int,
     conn.execute(
         "INSERT INTO position_lots(code,buy_date,shares,cost_amount) VALUES (?,?,?,?)",
         (code, date, shares, total_cost))
-    conn.commit()
 
 
 def record_sell(conn: sqlite3.Connection, code: str, date: str, shares: int,
@@ -93,7 +92,6 @@ def record_sell(conn: sqlite3.Connection, code: str, date: str, shares: int,
         "UPDATE account SET cash=cash+?, realized_pnl=realized_pnl+?, "
         "updated_at=datetime('now') WHERE id=1", (net, realized))
     conn.execute("DELETE FROM position_lots WHERE shares<=0")
-    conn.commit()
     return realized
 
 

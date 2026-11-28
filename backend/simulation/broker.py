@@ -1,15 +1,15 @@
-"""模拟订单撮合：次日按真实可得开盘价成交，严格遵守 A 股规则。
+"""模拟订单撮合：次日按真实可得价格成交，严格保留 A 股风险约束。
 
-无未来价格守卫：撮合日必须严格晚于决策日（收盘后决策只能次日执行）。
-无法确认成交（停牌/涨跌停/一字板/缺数据/T+1 不足）保留未成交，超期作废。
-现金不足时缩减至可买整手；绝不虚构成交。
+每张订单在独立事务内认领、计算、修改账户、记录成交并完成订单。
+认领条件与 trades(order_id) 唯一约束共同防止并发或崩溃重试重复成交。
 """
 from __future__ import annotations
 
 import logging
 import sqlite3
 
-from .account import eligible_shares, get_account, record_buy, record_sell
+from ..db import transaction
+from .account import eligible_shares, get_account, get_positions, record_buy, record_sell
 from .rules import (
     _code_num,
     fill_check_buy,
@@ -24,15 +24,13 @@ log = logging.getLogger("nine-quarter.broker")
 def create_order(conn: sqlite3.Connection, decision_date: str, code: str,
                  name: str, side: str, target_weight: float,
                  planned_shares: int, ref_price: float, reason: str) -> int:
-    # 幂等：同一决策日、同一股票、同一方向只允许一张订单，
-    # 避免每日流程中断重跑时重复建单/重复成交。
+    # 幂等：同一决策日、同一股票、同一方向只允许一张订单。
     existing = conn.execute(
         "SELECT id FROM orders WHERE decision_date=? AND code=? AND side=? "
         "ORDER BY id LIMIT 1", (decision_date, code, side)).fetchone()
     if existing is not None:
         return existing["id"]
-    # 前一日的同方向订单仍未成交时也不再叠加新单，避免同一股票重复买入
-    # 导致实际仓位超过单只上限（卖出同理，避免重复计划卖出）。
+    # 前一日的同方向订单仍未成交时不再叠加新单。
     pending = conn.execute(
         "SELECT id FROM orders WHERE code=? AND side=? AND status='pending' "
         "ORDER BY id LIMIT 1", (code, side)).fetchone()
@@ -49,18 +47,13 @@ def create_order(conn: sqlite3.Connection, decision_date: str, code: str,
 
 
 def _wait_or_expire(conn, order, expire_days: int) -> str:
+    """推进等待天数；调用方事务负责提交或回滚。"""
     wait = order["wait_days"] + 1
-    if wait >= expire_days:
-        conn.execute(
-            "UPDATE orders SET status='expired', wait_days=?, updated_at=datetime('now') "
-            "WHERE id=?", (wait, order["id"]))
-        conn.commit()
-        return "expired"
+    status = "expired" if wait >= expire_days else "pending"
     conn.execute(
-        "UPDATE orders SET wait_days=?, updated_at=datetime('now') WHERE id=?",
-        (wait, order["id"]))
-    conn.commit()
-    return "pending"
+        "UPDATE orders SET status=?, wait_days=?, updated_at=datetime('now') "
+        "WHERE id=? AND status='processing'", (status, wait, order["id"]))
+    return status
 
 
 def _record_trade(conn, order_id, code, side, trade_date, price, shares,
@@ -73,85 +66,142 @@ def _record_trade(conn, order_id, code, side, trade_date, price, shares,
          costs["commission"], costs["stamp_tax"], costs["transfer_fee"], price_source))
 
 
-def _affordable_buy_shares(conn, code, price, planned, cost_kwargs) -> int:
+def _latest_price_on_or_before(conn, code: str, date: str) -> float | None:
+    row = conn.execute(
+        "SELECT close FROM daily_bars WHERE code=? AND date<=? AND close IS NOT NULL "
+        "ORDER BY date DESC LIMIT 1", (code, date)).fetchone()
+    return float(row["close"]) if row else None
+
+
+def _execution_equity(conn, trade_date: str, buy_code: str, buy_price: float,
+                      positions: dict[str, dict]) -> float:
+    """以现金 + 评估日以前可得市值估算执行时账户权益。"""
     cash = get_account(conn)["cash"]
-    est = round_buy_shares(code, int(cash / (price * 1.001))) if price > 0 else 0
-    shares = min(planned, est)
+    market_value = 0.0
+    for code, pos in positions.items():
+        price = buy_price if code == buy_code else _latest_price_on_or_before(
+            conn, code, trade_date)
+        if price is None:
+            price = pos["avg_cost"]
+        market_value += pos["shares"] * price
+    return cash + market_value
+
+
+def _affordable_buy_shares(conn, code, price, planned, cost_kwargs,
+                           trade_date=None, max_position_weight=1.0):
+    """同时受现金、整手规则和执行时单票仓位上限约束。"""
+    cash = get_account(conn)["cash"]
+    positions = get_positions(conn)
+    held_shares = positions.get(code, {}).get("shares", 0)
+    equity = _execution_equity(conn, trade_date, code, price, positions) \
+        if trade_date else cash + held_shares * price
+    room = max_position_weight * equity - held_shares * price
+
+    cash_est = round_buy_shares(code, int(cash / (price * 1.001))) if price > 0 else 0
+    room_est = round_buy_shares(code, int(max(0.0, room) / (price * 1.001))) \
+        if price > 0 else 0
+    shares = min(int(planned), cash_est, room_est)
     step = 1 if _code_num(code).startswith(("688", "689")) else 100
     while shares > 0:
         costs = trade_costs(shares * price, "buy", **cost_kwargs)
-        if shares * price + costs["total"] <= cash + 1e-6:
+        post_value = (held_shares + shares) * price
+        if (shares * price + costs["total"] <= cash + 1e-6
+                and post_value <= max_position_weight * equity + 1e-6):
             return shares
         shares = round_buy_shares(code, shares - step)
     return 0
 
 
+def _finish_order(conn, order_id, code, side, trade_date, price, shares, costs):
+    conn.execute(
+        "UPDATE orders SET status='filled', filled_date=?, filled_price=?, "
+        "filled_shares=?, fees=?, updated_at=datetime('now') "
+        "WHERE id=? AND status='processing'",
+        (trade_date, price, shares, costs["total"], order_id))
+    return dict(order_id=order_id, code=code, action="filled", side=side,
+                price=price, shares=shares)
+
+
 def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                            bars: dict[str, dict], expire_days: int = 3,
                            cost_kwargs: dict | None = None,
-                           price_source: str = "daily_open") -> list[dict]:
-    """处理所有 pending 订单。bars 为撮合日真实日线（含 open/preclose/trade_status）。
-
-    price_source：daily_open（盘后按当日开盘价）或 realtime_snapshot（上午实时价）。
-    """
+                           price_source: str = "daily_open",
+                           max_position_weight: float = 1.0) -> list[dict]:
+    """逐单原子处理 pending 订单，bars 必须是撮合日真实可得行情。"""
     cost_kwargs = cost_kwargs or {}
-    orders = conn.execute(
-        "SELECT * FROM orders WHERE status='pending' ORDER BY id").fetchall()
+    order_ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM orders WHERE status='pending' ORDER BY id")]
     events: list[dict] = []
-    for o in orders:
-        # 无未来价格守卫：撮合日必须严格晚于决策日
-        if trade_date <= o["decision_date"]:
-            continue
-        code = o["code"]
-        bar = bars.get(code)
-        if bar is None:
-            status = _wait_or_expire(conn, o, expire_days)
-            events.append(dict(order_id=o["id"], code=code, action=status,
-                               reason="无当日行情"))
-            continue
-        is_st = bool(bar.get("is_st", 0))
-        if o["side"] == "buy":
-            ok, price, reason = fill_check_buy(code, bar, is_st)
-            if not ok:
-                status = _wait_or_expire(conn, o, expire_days)
-                events.append(dict(order_id=o["id"], code=code, action=status, reason=reason))
+    for order_id in order_ids:
+        with transaction(conn):
+            claimed = conn.execute(
+                "UPDATE orders SET status='processing', updated_at=datetime('now') "
+                "WHERE id=? AND status='pending'", (order_id,))
+            if claimed.rowcount != 1:
                 continue
-            shares = _affordable_buy_shares(conn, code, price, o["planned_shares"], cost_kwargs)
-            if shares <= 0:
-                status = _wait_or_expire(conn, o, expire_days)
-                events.append(dict(order_id=o["id"], code=code, action=status, reason="现金不足"))
+            o = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+            # 无未来价格守卫：撮合日必须严格晚于决策日。
+            if trade_date <= o["decision_date"]:
+                conn.execute(
+                    "UPDATE orders SET status='pending', updated_at=datetime('now') "
+                    "WHERE id=?", (order_id,))
                 continue
-            costs = trade_costs(shares * price, "buy", **cost_kwargs)
-            record_buy(conn, code, trade_date, shares, price, costs)
-            _record_trade(conn, o["id"], code, "buy", trade_date, price, shares, costs, price_source)
-            conn.execute(
-                "UPDATE orders SET status='filled', filled_date=?, filled_price=?, "
-                "filled_shares=?, fees=?, updated_at=datetime('now') WHERE id=?",
-                (trade_date, price, shares, costs["total"], o["id"]))
-            conn.commit()
-            events.append(dict(order_id=o["id"], code=code, action="filled",
-                               side="buy", price=price, shares=shares))
-        else:  # sell
+
+            code = o["code"]
+            bar = bars.get(code)
+            if bar is None:
+                action = _wait_or_expire(conn, o, expire_days)
+                events.append(dict(order_id=order_id, code=code, action=action,
+                                   reason="无当日行情"))
+                continue
+            is_st = bool(bar.get("is_st", 0))
+            if o["side"] == "buy":
+                ok, price, reason = fill_check_buy(code, bar, is_st)
+                if not ok:
+                    action = _wait_or_expire(conn, o, expire_days)
+                    events.append(dict(order_id=order_id, code=code, action=action,
+                                       reason=reason))
+                    continue
+                shares = _affordable_buy_shares(
+                    conn, code, price, o["planned_shares"], cost_kwargs,
+                    trade_date=trade_date, max_position_weight=max_position_weight)
+                if shares <= 0:
+                    action = _wait_or_expire(conn, o, expire_days)
+                    cash_only = _affordable_buy_shares(
+                        conn, code, price, o["planned_shares"], cost_kwargs,
+                        trade_date=trade_date, max_position_weight=1.0)
+                    reason = "现金不足" if cash_only <= 0 else "仓位上限内无整手空间"
+                    events.append(dict(order_id=order_id, code=code, action=action,
+                                       reason=reason))
+                    continue
+                costs = trade_costs(shares * price, "buy", **cost_kwargs)
+                record_buy(conn, code, trade_date, shares, price, costs)
+                _record_trade(conn, order_id, code, "buy", trade_date, price,
+                              shares, costs, price_source)
+                event = _finish_order(conn, order_id, code, "buy", trade_date,
+                                      price, shares, costs)
+                events.append(event)
+                continue
+
+            # 卖出路径。
             elig = eligible_shares(conn, code, trade_date)
             if elig <= 0:
-                status = _wait_or_expire(conn, o, expire_days)
-                events.append(dict(order_id=o["id"], code=code, action=status,
+                action = _wait_or_expire(conn, o, expire_days)
+                events.append(dict(order_id=order_id, code=code, action=action,
                                    reason="T+1 可卖不足"))
                 continue
             ok, price, reason = fill_check_sell(code, bar, is_st)
             if not ok:
-                status = _wait_or_expire(conn, o, expire_days)
-                events.append(dict(order_id=o["id"], code=code, action=status, reason=reason))
+                action = _wait_or_expire(conn, o, expire_days)
+                events.append(dict(order_id=order_id, code=code, action=action,
+                                   reason=reason))
                 continue
             shares = min(o["planned_shares"], elig)
             costs = trade_costs(shares * price, "sell", **cost_kwargs)
             record_sell(conn, code, trade_date, shares, price, costs)
-            _record_trade(conn, o["id"], code, "sell", trade_date, price, shares, costs, price_source)
-            conn.execute(
-                "UPDATE orders SET status='filled', filled_date=?, filled_price=?, "
-                "filled_shares=?, fees=?, updated_at=datetime('now') WHERE id=?",
-                (trade_date, price, shares, costs["total"], o["id"]))
-            conn.commit()
-            events.append(dict(order_id=o["id"], code=code, action="filled",
-                               side="sell", price=price, shares=shares))
+            _record_trade(conn, order_id, code, "sell", trade_date, price,
+                          shares, costs, price_source)
+            event = _finish_order(conn, order_id, code, "sell", trade_date,
+                                  price, shares, costs)
+            events.append(event)
     return events

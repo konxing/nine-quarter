@@ -177,7 +177,8 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
             "SELECT DISTINCT code FROM orders WHERE status='pending'")]
         bars_today = _bars_on(conn, target, pending_codes)
         fill_events = process_pending_orders(
-            conn, target, bars_today, cfg.order_expire_days, _cost_kwargs(cfg))
+            conn, target, bars_today, cfg.order_expire_days, _cost_kwargs(cfg),
+            max_position_weight=cfg.max_position_weight)
 
         # 3 收盘估值
         held = list(get_positions(conn).keys())
@@ -319,7 +320,8 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
             }
         events = process_pending_orders(
             conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
-            price_source="realtime_snapshot")
+            price_source="realtime_snapshot",
+            max_position_weight=cfg.max_position_weight)
         log.info("上午撮合 %s：%d 笔", today, len(events))
         _job_end(conn, "morning", today, "success", f"fills={len(events)}")
         return {"status": "success", "date": today, "fills": len(events)}
