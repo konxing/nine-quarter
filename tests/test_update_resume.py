@@ -143,8 +143,11 @@ def _add_stocks(conn, codes):
     conn.commit()
 
 
-def _seed_ai_run(conn, codes, status="ok", run_at="2026-11-09T20:00:00+08:00"):
-    raw = _json.dumps({"audit": {}, "output": {
+def _seed_ai_run(conn, codes, status="ok", run_at="2026-11-09T20:00:00+08:00",
+                 audit_codes=None):
+    """raw output 照旧携带 AI 自述代码；审计区单独控制（默认与自述一致）。"""
+    audit = {"data_priority": list(codes if audit_codes is None else audit_codes)}
+    raw = _json.dumps({"audit": audit, "output": {
         "actions": [],
         "data_priority": {"codes": list(codes), "reason": "AI 指定顺序"}}},
         ensure_ascii=False)
@@ -153,6 +156,16 @@ def _seed_ai_run(conn, codes, status="ok", run_at="2026-11-09T20:00:00+08:00"):
         "input_sha256,raw_output,output_sha256,status,error,next_review_at,"
         "created_at) VALUES (1,?,'wakeup','{}','h',?,'h',?,'','',datetime('now'))",
         (run_at, raw, status))
+    conn.commit()
+
+
+def _seed_raw_run(conn, raw_output: str, status="ok",
+                  run_at="2026-11-09T20:00:00+08:00"):
+    conn.execute(
+        "INSERT INTO ai_review_runs(wakeup_id,run_at,trigger,input_json,"
+        "input_sha256,raw_output,output_sha256,status,error,next_review_at,"
+        "created_at) VALUES (1,?,'wakeup','{}','h',?,'h',?,'','',datetime('now'))",
+        (run_at, raw_output, status))
     conn.commit()
 
 
@@ -250,6 +263,43 @@ class TestRefreshPriorityCodes:
 
         codes = refresh_priority_codes(conn)
         assert codes == ["sh.600009", "sh.600002", "sh.600000", "sz.000001"]
+
+    def test_audit_priority_is_authoritative_over_raw_output(self, conn):
+        """raw output 自述顺序不采信；只消费唤醒时已清洗的 audit.data_priority。"""
+        from backend.data_sources.update import refresh_priority_codes
+        _add_stocks(conn, ["sh.600008", "sh.600009"])
+        _seed_ai_run(conn, ["sh.600008", "sh.600009"],
+                     audit_codes=["sh.600009"])
+        codes = refresh_priority_codes(conn)
+        assert codes == ["sh.600009"]
+
+    def test_raw_code_rejected_at_wake_is_never_returned(self, conn):
+        """回归：raw output 声称优先，但唤醒审计为空（已全部拒绝）时不采信。"""
+        from backend.data_sources.update import refresh_priority_codes
+        _add_stocks(conn, ["sh.600005"])  # 在市但从不在候选/持仓白名单
+        conn.execute("INSERT INTO position_lots(code,buy_date,shares,cost_amount) "
+                     "VALUES ('sh.600000','2026-11-06',100,1000)")
+        conn.commit()
+        _seed_ai_run(conn, ["sh.600005"], audit_codes=[])
+        codes = refresh_priority_codes(conn)
+        assert "sh.600005" not in codes
+        assert codes == ["sh.600000"]
+
+    def test_audit_absent_or_old_format_returns_no_ai_priority(self, conn):
+        """旧格式（无 audit 区）或损坏输出：不采信任何 AI 代码，只留保证优先级。"""
+        from backend.data_sources.update import refresh_priority_codes
+        _add_stocks(conn, ["sh.600005"])
+        conn.execute("INSERT INTO position_lots(code,buy_date,shares,cost_amount) "
+                     "VALUES ('sh.600000','2026-11-06',100,1000)")
+        conn.commit()
+        legacy = _json.dumps({
+            "actions": [],
+            "data_priority": {"codes": ["sh.600005"], "reason": "旧格式"}},
+            ensure_ascii=False)
+        _seed_raw_run(conn, legacy)
+        codes = refresh_priority_codes(conn)
+        assert codes == ["sh.600000"]
+        assert "sh.600005" not in codes
 
     def test_unknown_inactive_or_duplicate_ai_codes_are_ignored(self, conn):
         from backend.data_sources.update import refresh_priority_codes

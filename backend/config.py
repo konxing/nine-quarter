@@ -25,6 +25,16 @@ def _i(name: str, default: int) -> int:
         return default
 
 
+def _bounded_i(name: str, default: int, low: int, high: int) -> int:
+    """整数环境变量并夹到安全区间，防止误配成负数或超大值。"""
+    return max(low, min(high, _i(name, default)))
+
+
+# 晨间行业补全：单次最多逐股补多少只缺失行业，避免一次早晨扫数千只股票。
+MORNING_INDUSTRY_LIMIT_DEFAULT = 100
+MORNING_INDUSTRY_LIMIT_MAX = 1000
+
+
 @dataclass
 class Settings:
     # 路径
@@ -80,6 +90,11 @@ class Settings:
     timezone: str = "Asia/Shanghai"
     morning_time: str = field(default_factory=lambda: os.environ.get("MORNING_TIME", "09:35"))
     daily_times: str = field(default_factory=lambda: os.environ.get("DAILY_TIMES", "18:00,18:30,19:00,19:30"))
+    # 晨间单次行业补全上限：缺失行业逐股补全分多次推进，单次请求有界。
+    morning_industry_limit: int = field(
+        default_factory=lambda: _bounded_i(
+            "MORNING_INDUSTRY_LIMIT", MORNING_INDUSTRY_LIMIT_DEFAULT,
+            0, MORNING_INDUSTRY_LIMIT_MAX))
 
     # 数据
     backfill_calendar_days: int = field(default_factory=lambda: _i("BACKFILL_CALENDAR_DAYS", 150))

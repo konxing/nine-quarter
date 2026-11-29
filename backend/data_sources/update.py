@@ -29,7 +29,12 @@ PRIORITY_LIMIT = 100
 
 
 def _latest_ai_priority_codes(conn: sqlite3.Connection) -> list[str]:
-    """最近一次成功唤醒的 data_priority.codes；任何损坏都返回空列表。"""
+    """最近一次成功唤醒 audit.data_priority：唤醒时已按候选/持仓白名单清洗。
+
+    只信任审计区；`output.data_priority` 是 AI 原始自述，可能含编造代码，
+    一律不采信。旧格式（无 audit）或任何损坏都返回空列表，由持仓/待成交/
+    最近候选兜底——安全优先，绝不把未校验代码交给行情更新。
+    """
     try:
         row = conn.execute(
             "SELECT raw_output FROM ai_review_runs WHERE status='ok' "
@@ -42,7 +47,7 @@ def _latest_ai_priority_codes(conn: sqlite3.Connection) -> list[str]:
         parsed = json.loads(row["raw_output"])
     except (TypeError, ValueError):
         return []
-    # 兼容标准 {"audit":..., "output":...} 包装与直接输出两种历史形态。
+    # 容忍 JSON 字符串二次编码的历史形态，但只解析外层包装。
     for _ in range(2):
         if not isinstance(parsed, str):
             break
@@ -50,17 +55,15 @@ def _latest_ai_priority_codes(conn: sqlite3.Connection) -> list[str]:
             parsed = json.loads(parsed)
         except (TypeError, ValueError):
             return []
-    containers = []
-    if isinstance(parsed, dict):
-        containers.append(parsed)
-        if isinstance(parsed.get("output"), dict):
-            containers.append(parsed["output"])
-    for container in containers:
-        spec = container.get("data_priority")
-        if isinstance(spec, dict) and isinstance(spec.get("codes"), list):
-            return [c for c in spec["codes"]
-                    if isinstance(c, str) and c.strip()]
-    return []
+    if not isinstance(parsed, dict):
+        return []
+    audit = parsed.get("audit")
+    if not isinstance(audit, dict):
+        return []
+    codes = audit.get("data_priority")
+    if not isinstance(codes, list):
+        return []
+    return [c for c in codes if isinstance(c, str) and c.strip()]
 
 
 def _guaranteed_priority_codes(conn: sqlite3.Connection) -> list[str]:

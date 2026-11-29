@@ -1,8 +1,9 @@
 """个股行业与市值更新。
 
 行业用于初筛相对行业强弱与复盘行业对比；缺失时相关因子降级为中性，不阻塞主流程。
-晨间优先用一次全市场快照刷新市值；快照失败时降级为优先/持仓代码逐股更新，
-并明确记录降级。行业始终只补缺失，不覆盖已有值。
+晨间优先用一次全市场快照刷新市值；快照失败或无可用市值时降级为优先/持仓代码
+逐股更新，并明确记录降级。行业只补缺失、不覆盖已有值，且每次运行按上限分批推进，
+剩余部分如实记为延后（deferred），不会让任务失败。
 """
 from __future__ import annotations
 
@@ -111,17 +112,37 @@ def _fallback_individual(conn: sqlite3.Connection, codes: list[str],
     return result
 
 
+def _industry_cap(limit) -> int | None:
+    """行业补全上限：None 表示调用方显式要求不限；非法值按 0（本次不补）处理。"""
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return 0
+    return max(0, limit)
+
+
 def _refresh_missing_industry(conn: sqlite3.Connection,
                               priority_codes: list[str],
-                              sleep: float = 0.05) -> dict:
-    """只补行业缺失的在市股票；优先代码排在前面，其余继续。"""
+                              sleep: float = 0.05,
+                              limit: int | None = None,
+                              only_codes: set[str] | None = None) -> dict:
+    """只补行业缺失的在市股票；优先代码排前，单次最多补 limit 只。
+
+    剩余缺失以 remaining/deferred 如实返回：deferred 是因上限或降级范围
+    本轮未尝试的数量，延后不是失败，调用方不得据此判为降级或失败。
+    """
+    cap = _industry_cap(limit)
     missing = [r["code"] for r in conn.execute(
         "SELECT code FROM stocks WHERE type='1' AND status='1' "
         "AND (industry IS NULL OR industry='')")]
     rank = {code: i for i, code in enumerate(priority_codes or ())}
     missing.sort(key=lambda code: (rank.get(code, len(rank)), code))
+    eligible = missing if only_codes is None else [
+        code for code in missing if code in only_codes]
+    selected = eligible if cap is None else eligible[:cap]
+    deferred = len(missing) - len(selected)
     attempted = updated = failed = 0
-    for code in missing:
+    for code in selected:
         attempted += 1
         try:
             info = fetch_stock_info(code)
@@ -140,13 +161,19 @@ def _refresh_missing_industry(conn: sqlite3.Connection,
         "SELECT COUNT(*) AS n FROM stocks WHERE type='1' AND status='1' "
         "AND (industry IS NULL OR industry='')").fetchone()["n"]
     return {"attempted": attempted, "updated": updated, "failed": failed,
-            "remaining": remaining}
+            "remaining": remaining, "deferred": deferred}
 
 
 def refresh_market_info(conn: sqlite3.Connection,
                         priority_codes: list[str] | None = None,
-                        sleep: float = 0.05) -> dict:
-    """晨间行情信息刷新：批量市值 -> 缺失行业；批量失败降级为优先代码单股更新。"""
+                        sleep: float = 0.05,
+                        industry_limit: int | None = None) -> dict:
+    """晨间行情信息刷新：批量市值 -> 缺失行业；批量无可用结果时降级。
+
+    批量快照失败或没有任何可用总市值（空行/列漂移/全为 None）都判为
+    degraded 并只对优先代码做单股兜底；行业补全单次最多 industry_limit 只，
+    优先代码在前。剩余延后只记录在消息里，绝不让任务失败或误报降级。
+    """
     if priority_codes is None:
         try:
             priority_codes = refresh_priority_codes(conn)
@@ -157,24 +184,43 @@ def refresh_market_info(conn: sqlite3.Connection,
                       if isinstance(c, str) and c.strip()]
     result: dict = {"status": "ok", "message": "", "priority_codes": priority_codes,
                     "batch": None, "fallback": None, "industry": None}
+    degraded_reason = ""
     try:
         rows = fetch_market_snapshot()
         stats = update_market_caps(conn, rows)
         result["batch"] = {"status": "ok", "rows": len(rows), **stats}
+        if stats["updated"] <= 0:
+            degraded_reason = (
+                "批量快照无可用总市值"
+                f"（rows={len(rows)}，matched={stats['matched']}，"
+                f"skipped={stats['skipped']}）")
+            result["batch"]["status"] = "empty"
+            log.warning("批量行情快照为空或无可用市值，降级为优先/持仓代码"
+                        "单股更新：rows=%s matched=%s skipped=%s",
+                        len(rows), stats["matched"], stats["skipped"])
     except Exception as exc:
         log.warning("批量行情快照失败，降级为优先/持仓代码单股更新：%s", exc)
-        result["status"] = "degraded"
-        result["message"] = f"批量快照失败，已降级为优先代码单股更新：{exc}"
+        degraded_reason = f"批量快照失败：{exc}"
         result["batch"] = {"status": "failed", "rows": 0, "matched": 0,
                            "updated": 0, "unmatched": 0, "skipped": 0,
                            "error": str(exc)[:300]}
+    if degraded_reason:
+        result["status"] = "degraded"
         result["fallback"] = _fallback_individual(conn, priority_codes, sleep=sleep)
-    result["industry"] = _refresh_missing_industry(conn, priority_codes, sleep=sleep)
-    batch_ok = result["batch"] and result["batch"]["status"] == "ok"
-    if batch_ok:
-        result["message"] = (
-            f"批量市值更新 {result['batch']['updated']} 只；"
-            f"行业补齐 {result['industry']['updated']} 只")
+        # 降级只允许补当前持仓/候选（优先集），绝不逐股扫全市场。
+        result["industry"] = _refresh_missing_industry(
+            conn, priority_codes, sleep=sleep, limit=industry_limit,
+            only_codes=set(priority_codes))
+        message = f"{degraded_reason}，已降级为优先代码单股更新"
+    else:
+        result["industry"] = _refresh_missing_industry(
+            conn, priority_codes, sleep=sleep, limit=industry_limit)
+        message = (f"批量市值更新 {result['batch']['updated']}只；"
+                   f"行业补齐 {result['industry']['updated']}只")
+    deferred = result["industry"].get("deferred") or 0
+    if deferred:
+        message += f"；行业延后 {deferred}只"
+    result["message"] = message
     return result
 
 

@@ -18,7 +18,11 @@ from zoneinfo import ZoneInfo
 from .ai_analysis.client import AIClient, AIError
 from .ai_analysis.prompts import PICK_PROMPT_VERSION
 from .ai_analysis.stock_pick import PickValidationError, build_payload, pick_stocks
-from .config import Settings
+from .config import (
+    MORNING_INDUSTRY_LIMIT_DEFAULT,
+    MORNING_INDUSTRY_LIMIT_MAX,
+    Settings,
+)
 from .data_sources.baostock_source import BaoStockSource, DataSourceError
 from .data_sources.calendar import is_trading_day, prev_trading_day
 from .data_sources.collector import active_stock_codes
@@ -367,6 +371,14 @@ def _write_daily_report(conn, cfg, target, screen, result, ai_status, snap,
                                                       encoding="utf-8")
 
 
+def _morning_industry_limit(cfg: Settings) -> int:
+    """晨间行业补全上限：配置异常或缺失时回落到默认值，保证永远有界。"""
+    value = getattr(cfg, "morning_industry_limit", None)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return MORNING_INDUSTRY_LIMIT_DEFAULT
+    return max(0, min(MORNING_INDUSTRY_LIMIT_MAX, value))
+
+
 def run_morning(conn: sqlite3.Connection, cfg: Settings,
                 today: str | None = None) -> dict:
     """上午按实时可得价格处理昨日订单，随后刷新市值与缺失行业。
@@ -410,19 +422,24 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
         log.info("上午撮合 %s：%d 笔", today, len(events))
 
         # 订单已成功落库后才刷新行情信息；其失败绝不回滚订单，也绝不伪报成功掩盖订单失败。
+        # 行业补全按配置上限分批推进，任何情况下都不会无界逐股请求。
         try:
-            market_info = refresh_market_info(conn)
+            market_info = refresh_market_info(
+                conn, industry_limit=_morning_industry_limit(cfg))
         except Exception as e:
             log.exception("上午行情信息刷新失败（订单处理已成功，不回滚）")
             market_info = {"status": "failed",
                            "message": f"行情信息刷新异常：{e}"}
         market_status = market_info.get("status") or "ok"
+        deferred = (market_info.get("industry") or {}).get("deferred") or 0
         message = f"fills={len(events)}"
         if market_status != "ok":
             reason = market_info.get("message") or "行情信息刷新失败"
             message += f"；行情信息降级（{market_status}）：{reason}"
             log.warning("上午行情信息降级 %s：%s", today, reason)
         else:
+            if deferred:
+                message += f"；行业延后 {deferred}只"
             log.info("上午行情信息刷新完成 %s：%s", today,
                      market_info.get("message", ""))
         finish_job(conn, "morning", today, owner, "success", message)
