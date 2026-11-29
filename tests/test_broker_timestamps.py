@@ -283,10 +283,11 @@ def test_same_day_sizing_ignores_current_day_close_and_respects_pit_cap(
 
 
 @pytest.mark.parametrize("holding_quote_at", [
+    DECISION_AT,                    # 与决策同一时点，不早于决策即可用
     "2026-11-10T10:00:30+08:00",
     QUOTE_AT,
     "2026-11-10T02:00:30Z",
-], ids=["before-target", "at-target", "normalized-utc"])
+], ids=["at-decision", "before-target", "at-target", "normalized-utc"])
 def test_same_day_sizing_uses_eligible_execution_time_holding_quote(
         conn, holding_quote_at):
     seed_other_holding(conn, current_close=1.0)
@@ -307,13 +308,12 @@ def test_same_day_sizing_uses_eligible_execution_time_holding_quote(
 
 @pytest.mark.parametrize("holding_quote_at", [
     "2026-11-10T10:02:00+08:00",  # 晚于目标证券执行行情
-    "2026-11-10T10:00:00+08:00",  # 未严格晚于决策
-    "2026-11-10T09:59:00+08:00",
+    "2026-11-10T09:59:00+08:00",  # 早于决策
     "2026-11-10T10:00:30",         # 无时区
     "not-a-timestamp",
     "2026-11-09T10:00:30+08:00",  # 上海日期不匹配
     None,
-], ids=["after-target", "at-decision", "before-decision", "naive",
+], ids=["after-target", "before-decision", "naive",
         "malformed", "wrong-date", "missing"])
 def test_same_day_sizing_rejects_unusable_holding_quotes(conn, holding_quote_at):
     seed_other_holding(conn)
@@ -373,7 +373,7 @@ def test_same_day_sizing_falls_back_to_avg_cost_without_prior_session(conn):
     ("buy", "2026-11-10T09:59:00+08:00", None),
     ("buy", "2026-11-11T16:00:00Z", None),
 ], ids=["valid-buy", "valid-utc-buy", "valid-sell", "malformed", "naive",
-        "stale-date", "equal-decision", "before-decision", "wrong-shanghai-date"])
+        "stale-date", "prior-day-quote", "before-decision", "wrong-shanghai-date"])
 def test_next_day_fill_persists_only_reliable_optional_trade_at(
         conn, side, quote_at, expected):
     if side == "sell":
@@ -410,6 +410,34 @@ def test_next_day_valid_quote_without_decision_can_persist_timestamp(conn):
 
     assert status(conn, oid) == "filled"
     assert conn.execute("SELECT trade_at FROM trades").fetchone()[0] == quote_at
+
+
+def test_next_day_optional_trade_at_equal_to_decision_is_persisted(conn):
+    # 次日成交时间与决策时点相同：不早于决策，按“不得早于”规则应保留；
+    # 该边界不改变次日成交可用性。
+    decision_at = "2026-11-11T09:30:00+08:00"
+    oid = order(conn, decision="2026-11-10", decision_at=decision_at)
+
+    process_pending_orders(conn, "2026-11-11", {
+        "sh.600000": bar(trade_at=decision_at)})
+
+    assert status(conn, oid) == "filled"
+    assert conn.execute("SELECT trade_at FROM trades").fetchone()[0] == decision_at
+
+
+def test_next_day_sizing_still_uses_daily_bar_through_trade_date(conn):
+    seed_other_holding(conn, current_close=10.0)
+    conn.execute(
+        "INSERT INTO daily_bars(code,date,close) VALUES (?,?,?)",
+        ("sh.600001", "2026-11-11", 11.0))
+    conn.commit()
+    order(conn, decision="2026-11-09", decision_at=None, shares=2000)
+
+    process_pending_orders(
+        conn, "2026-11-11", {"sh.600000": bar()}, max_position_weight=0.20)
+
+    # 次日撮合仍可使用截至 trade_date 的日线：11,000 市值使 2,000 股在 20% 内。
+    assert conn.execute("SELECT shares FROM trades").fetchone()[0] == 2000
 
 
 def test_successful_same_day_sell_persists_provenance_and_updates_ledger(conn):

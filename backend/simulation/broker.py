@@ -96,24 +96,34 @@ def _aware_iso8601(value: object) -> datetime | None:
         return None
 
 
-def _same_day_timestamp_ok(decision_at: object, quote_at: object,
-                           trade_date: str) -> bool:
+def _quote_on_trade_date_ok(decision_at: object, quote_at: object,
+                            trade_date: str, *, strictly_after: bool) -> bool:
+    """行情必须 aware、上海日期匹配，并按需严格晚于或允许等于决策时点。"""
     decision = _aware_iso8601(decision_at)
     quote = _aware_iso8601(quote_at)
     if decision is None or quote is None:
         return False
     try:
-        quote_after_decision = (
-            quote.astimezone(timezone.utc) > decision.astimezone(timezone.utc))
+        quote_utc = quote.astimezone(timezone.utc)
+        decision_utc = decision.astimezone(timezone.utc)
         shanghai_date = quote.astimezone(_SHANGHAI).date().isoformat()
     except (ValueError, OverflowError):
         return False
-    return quote_after_decision and shanghai_date == trade_date
+    ordered = (quote_utc > decision_utc if strictly_after
+               else quote_utc >= decision_utc)
+    return ordered and shanghai_date == trade_date
+
+
+def _same_day_timestamp_ok(decision_at: object, quote_at: object,
+                           trade_date: str) -> bool:
+    """同日目标证券成交：行情必须严格晚于决策且落在撮合日。"""
+    return _quote_on_trade_date_ok(decision_at, quote_at, trade_date,
+                                   strictly_after=True)
 
 
 def _reliable_trade_at(value: object, decision_at: object,
                        trade_date: str) -> str | None:
-    """可选成交时间：aware、上海日期正确且严格晚于已有决策，否则不落库。"""
+    """可选成交时间：aware、上海日期正确且不早于已有决策，否则不落库。"""
     quote = _aware_iso8601(value)
     if quote is None:
         return None
@@ -124,7 +134,7 @@ def _reliable_trade_at(value: object, decision_at: object,
             decision = _aware_iso8601(decision_at)
             if (decision is None
                     or quote.astimezone(timezone.utc)
-                    <= decision.astimezone(timezone.utc)):
+                    < decision.astimezone(timezone.utc)):
                 return None
     except (ValueError, OverflowError):
         return None
@@ -133,9 +143,10 @@ def _reliable_trade_at(value: object, decision_at: object,
 
 def _holding_realtime_price(holding_bar: dict | None, decision_at: object,
                             execution_at: object, trade_date: str) -> float | None:
-    """仅接受决策后且不晚于目标执行行情的其他持仓实时快照收盘价。"""
-    if not isinstance(holding_bar, dict) or not _same_day_timestamp_ok(
-            decision_at, holding_bar.get("trade_at"), trade_date):
+    """仅接受不早于决策且不晚于目标执行行情的其他持仓实时快照收盘价。"""
+    if not isinstance(holding_bar, dict) or not _quote_on_trade_date_ok(
+            decision_at, holding_bar.get("trade_at"), trade_date,
+            strictly_after=False):
         return None
     holding_at = _aware_iso8601(holding_bar.get("trade_at"))
     target_at = _aware_iso8601(execution_at)
@@ -280,7 +291,10 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                     action = _wait_or_expire(conn, o, expire_days, trade_date, "无法成交")
                     cash_only = _affordable_buy_shares(
                         conn, code, price, o["planned_shares"], cost_kwargs,
-                        trade_date=trade_date, max_position_weight=1.0)
+                        trade_date=trade_date, max_position_weight=1.0,
+                        same_day=same_day, bars=bars,
+                        decision_at=o["decision_at"],
+                        execution_at=bar.get("trade_at"))
                     reason = "现金不足" if cash_only <= 0 else "仓位上限内无整手空间"
                     events.append(dict(order_id=order_id, code=code, action=action,
                                        reason=reason))
