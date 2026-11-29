@@ -55,7 +55,37 @@ class TestLogFont:
         assert "项目目录：E:\\nine-quarter" in app.log_text.get("1.0", "end")
 
 
+class TestVisuals:
+    def test_animated_background_is_attached(self, app):
+        assert app._background.winfo_manager() == "place"
+        assert len(app._background._glows) >= 4
+
+    def test_background_timer_stops_with_app(self, app):
+        assert app._background._after_id is not None
+        app._background.stop()
+        assert app._background._after_id is None
+
+    def test_active_wizard_step_is_highlighted(self, app, tmp_path):
+        from launcher.app import CARD, CARD_ALT
+
+        app._apply_status(_status(tmp_path, bars=0), initial=True)
+        app._step = 1
+        app._render()
+        assert len(app._step_rows) == 4
+        assert app._step_rows[1].cget("bg") == CARD_ALT
+        assert app._step_rows[0].cget("bg") == CARD
+
+
 class TestWizard:
+    def test_restart_after_backfill_lands_directly_on_ai_step(self, app, tmp_path):
+        app._apply_status(_status(tmp_path, bars=0), initial=True)
+        assert app._step == 1
+        app._apply_status(_status(tmp_path, bars=514924, stocks=5565,
+                                  ai={"configured": False, "model": "",
+                                      "key_configured": False, "key_masked": "",
+                                      "base_url": "", "source": "none"}), initial=True)
+        assert app._step == 2
+
     def test_lands_on_first_incomplete_step(self, app, tmp_path):
         """环境与数据都就绪、只差 AI 时，引导应直接停在 AI 配置这一步。"""
         app._apply_status(_status(tmp_path, ai={"configured": False, "model": "",

@@ -13,6 +13,7 @@ from pathlib import Path
 from tkinter import messagebox
 
 from . import core
+from .background import AnimatedBackground
 
 BG = "#0e1520"
 CARD = "#16202e"
@@ -36,6 +37,8 @@ class App(tk.Tk):
         self.geometry("1040x680")
         self.minsize(940, 620)
         self.configure(bg=BG)
+        self._background = AnimatedBackground(self, takefocus=False)
+        self._background.place(x=0, y=0, relwidth=1, relheight=1)
         self._log_q: queue.Queue = queue.Queue()
         self._busy = False
         self._stop = threading.Event()
@@ -72,7 +75,8 @@ class App(tk.Tk):
     def _build(self):
         head = tk.Frame(self, bg=BG)
         head.pack(fill="x", padx=22, pady=(18, 10))
-        self._label(head, "nine-quarter", size=19, bold=True, color=ACCENT).pack(side="left")
+        self._label(head, "●", size=15, color=ACCENT).pack(side="left")
+        self._label(head, " nine-quarter", size=19, bold=True, color=ACCENT).pack(side="left")
         self._label(head, "  AI 股票筛选与模拟投资 · 个人研究 · 非实盘",
                     size=10, color=SUB).pack(side="left", pady=(8, 0))
         self._mode_label = self._label(head, "", size=10, color=SUB)
@@ -199,14 +203,23 @@ class App(tk.Tk):
 
     def _render_wizard(self, st: core.Status):
         titles = ["1 环境准备", "2 行情数据", "3 AI 配置", "4 启动"]
+        self._step_rows = []
         nav = self._card(self.panel)
         nav.pack(fill="x", pady=(0, 12))
         inner = tk.Frame(nav, bg=CARD)
         inner.pack(fill="x", padx=14, pady=12)
         for i, t in enumerate(titles):
-            color = ACCENT if i == self._step else (OK if i < self._step else SUB)
-            self._label(inner, t, size=10, color=color,
-                        bold=(i == self._step)).pack(anchor="w", pady=2)
+            active = i == self._step
+            row_bg = CARD_ALT if active else CARD
+            row = tk.Frame(inner, bg=row_bg, highlightthickness=1,
+                           highlightbackground=ACCENT if active else LINE)
+            row.pack(fill="x", pady=3)
+            self._step_rows.append(row)
+            accent = tk.Frame(row, width=3, bg=ACCENT if active else (OK if i < self._step else LINE))
+            accent.pack(side="left", fill="y")
+            self._label(row, f"  {t}", size=10,
+                        color=ACCENT if active else (OK if i < self._step else SUB),
+                        bold=active).pack(anchor="w", pady=5)
 
         card = self._card(self.panel)
         card.pack(fill="both", expand=True)
@@ -541,6 +554,11 @@ class App(tk.Tk):
 
     def _open_settings(self):
         webbrowser.open(f"http://127.0.0.1:{core.FRONTEND_PORT}/settings")
+
+    def destroy(self):
+        if hasattr(self, "_background"):
+            self._background.stop()
+        super().destroy()
 
     def _on_close(self):
         running = (self._backend and self._backend.poll() is None) or \
