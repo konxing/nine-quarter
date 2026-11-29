@@ -22,10 +22,12 @@ from .config import Settings
 from .data_sources.baostock_source import BaoStockSource, DataSourceError
 from .data_sources.calendar import is_trading_day, prev_trading_day
 from .data_sources.collector import active_stock_codes
+from .data_sources.info import refresh_market_info
 from .data_sources.news_collect import collect_news
 from .data_sources.update import (
     ensure_calendar,
     latest_available_date,
+    refresh_priority_codes,
     refresh_stock_pool,
     update_bars,
     update_indices,
@@ -130,7 +132,18 @@ def _save_picks(conn, run_date, result, model, ai_status) -> None:
 
 
 def _update_market_data(conn: sqlite3.Connection, cfg: Settings, today: str) -> str:
-    """更新行情到当日并校验覆盖率。未就绪抛 DataNotReadyError。返回目标日期。"""
+    """更新行情到当日并校验覆盖率。未就绪抛 DataNotReadyError。返回目标日期。
+
+    AI/持仓优先代码只决定拉取顺序并先提交；完整更新、失败率与覆盖率/指数门禁不变。
+    """
+    try:
+        priority_codes = refresh_priority_codes(conn)
+    except Exception as e:  # 优先级只是排序优化，不得阻断行情更新
+        log.warning("行情优先代码解析失败，按普通顺序更新：%s", e)
+        priority_codes = []
+    if priority_codes:
+        log.info("盘后日线优先更新 %d 只（AI/持仓/待成交/候选）：%s",
+                 len(priority_codes), ", ".join(priority_codes[:20]))
     with BaoStockSource() as bs:
         refresh_stock_pool(conn, bs)
         target = latest_available_date(bs, today)
@@ -138,8 +151,13 @@ def _update_market_data(conn: sqlite3.Connection, cfg: Settings, today: str) -> 
             raise DataNotReadyError(f"行情未更新到当日（最新 {target}，期望 {today}）")
         start = (dt.date.fromisoformat(today)
                  - dt.timedelta(days=cfg.backfill_calendar_days)).isoformat()
-        update_bars(conn, bs, start, target)
+        stats = update_bars(conn, bs, start, target,
+                            priority_codes=priority_codes)
         update_indices(conn, bs, start, target, cfg.index_codes)
+    if isinstance(stats, dict) and stats.get("priority_total"):
+        log.info("优先代码已先更新并提交：成功 %s 跳过 %s 失败 %s 缺失 %s",
+                 stats.get("priority_updated"), stats.get("priority_skipped"),
+                 stats.get("priority_failed"), stats.get("priority_missing"))
     ok, _cov, detail = check_coverage(conn, target, cfg.min_data_coverage)
     if not ok:
         raise DataNotReadyError(detail)
@@ -351,7 +369,11 @@ def _write_daily_report(conn, cfg, target, screen, result, ai_status, snap,
 
 def run_morning(conn: sqlite3.Connection, cfg: Settings,
                 today: str | None = None) -> dict:
-    """上午按实时可得价格处理昨日订单；不可得则留待盘后按开盘价撮合。"""
+    """上午按实时可得价格处理昨日订单，随后刷新市值与缺失行业。
+
+    订单失败 -> 任务失败（不刷新行情信息、不伪报成功）。
+    行情信息失败/降级 -> 已成功订单不回滚，任务仍成功并明确记录降级原因。
+    """
     from .data_sources.akshare_source import fetch_realtime
     today = today or beijing_today()
     ensure_account(conn, cfg.initial_capital)
@@ -386,8 +408,26 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
             price_source="realtime_snapshot",
             max_position_weight=cfg.max_position_weight)
         log.info("上午撮合 %s：%d 笔", today, len(events))
-        finish_job(conn, "morning", today, owner, "success", f"fills={len(events)}")
-        return {"status": "success", "date": today, "fills": len(events)}
+
+        # 订单已成功落库后才刷新行情信息；其失败绝不回滚订单，也绝不伪报成功掩盖订单失败。
+        try:
+            market_info = refresh_market_info(conn)
+        except Exception as e:
+            log.exception("上午行情信息刷新失败（订单处理已成功，不回滚）")
+            market_info = {"status": "failed",
+                           "message": f"行情信息刷新异常：{e}"}
+        market_status = market_info.get("status") or "ok"
+        message = f"fills={len(events)}"
+        if market_status != "ok":
+            reason = market_info.get("message") or "行情信息刷新失败"
+            message += f"；行情信息降级（{market_status}）：{reason}"
+            log.warning("上午行情信息降级 %s：%s", today, reason)
+        else:
+            log.info("上午行情信息刷新完成 %s：%s", today,
+                     market_info.get("message", ""))
+        finish_job(conn, "morning", today, owner, "success", message)
+        return {"status": "success", "date": today, "fills": len(events),
+                "market_info": market_info}
     except Exception as e:
         _finish_leased_job(conn, "morning", today, owner, "failed", str(e))
         log.exception("上午撮合失败 %s", today)

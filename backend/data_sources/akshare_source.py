@@ -7,6 +7,7 @@ AKShare 聚合东方财富等公开免费接口，个人非商业研究使用。
 from __future__ import annotations
 
 import logging
+import math
 
 from .baostock_source import DataSourceError
 
@@ -21,12 +22,13 @@ def _s(v) -> str:
 
 def _f(v) -> float | None:
     s = _s(v)
-    if s in ("", "-", "--", "—"):
+    if s in ("", "-", "--", "—", "nan", "None"):
         return None
     try:
-        return float(s)
+        number = float(s)
     except ValueError:
         return None
+    return number if math.isfinite(number) else None
 
 
 def rows_from_global(df) -> list[dict]:
@@ -83,6 +85,48 @@ def realtime_from_bid_ask(df) -> dict:
         "low": _f(m.get("最低")), "upper_limit": _f(m.get("涨停")),
         "lower_limit": _f(m.get("跌停")),
     }
+
+
+def normalize_stock_code(value) -> str:
+    """把六位 A 股代码归一为 BaoStock 风格前缀；不支持的板块返回空串。
+
+    6/9 开头 -> sh.；0/3 开头 -> sz.；其余（如北交所 4/8）一律跳过，绝不猜测。
+    """
+    text = _s(value)
+    if not text:
+        return ""
+    if text.startswith(("sh.", "sz.")):
+        number = text.split(".", 1)[1]
+    else:
+        number = text
+    if number.endswith(".0"):
+        number = number[:-2]
+    if not number.isdigit():
+        return ""
+    number = number.zfill(6)
+    if len(number) != 6:
+        return ""
+    if number[0] in ("6", "9"):
+        return f"sh.{number}"
+    if number[0] in ("0", "3"):
+        return f"sz.{number}"
+    return ""
+
+
+def rows_from_market_snapshot(df) -> list[dict]:
+    """东方财富全市场快照 -> 归一化行；缺列/异常值保留 None，绝不补造。"""
+    out: list[dict] = []
+    for _, r in df.iterrows():
+        code = normalize_stock_code(r.get("代码"))
+        if not code:
+            continue
+        out.append({
+            "code": code,
+            "name": _s(r.get("名称")),
+            "total_mv": _f(r.get("总市值")),
+            "circulating_mv": _f(r.get("流通市值")),
+        })
+    return out
 
 
 def info_from_individual(df) -> dict:
@@ -143,3 +187,13 @@ def fetch_stock_info(code: str) -> dict | None:
     except Exception as e:
         log.warning("个股信息获取失败 %s: %s", code, e)
         return None
+
+
+def fetch_market_snapshot() -> list[dict]:
+    """一次批量拉取全市场总市值/流通市值快照（东方财富）。失败抛 DataSourceError。"""
+    import akshare as ak
+    try:
+        df = ak.stock_zh_a_spot_em()
+        return rows_from_market_snapshot(df)
+    except Exception as e:
+        raise DataSourceError(f"全市场行情快照获取失败: {e}") from e

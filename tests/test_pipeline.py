@@ -162,6 +162,9 @@ class TestMorning:
             akshare_source, "fetch_realtime",
             lambda code: {"latest": 10.2, "open": 10.0, "preclose": 10.0,
                           "high": 10.3, "low": 9.9})
+        # 市值/行业刷新已单测，此处隔离其网络调用。
+        monkeypatch.setattr(pipeline, "refresh_market_info",
+                            lambda *a, **k: {"status": "ok"})
         res = run_morning(conn, cfg, today="2026-11-10")
         assert res["status"] == "success"
         assert res["fills"] == 1
@@ -312,3 +315,46 @@ class TestAIDegradation:
         assert (tmp_path / "daily-2026-11-10.md").exists()
         # 量化复盘仍生成（AI 不可用降级）
         assert conn.execute("SELECT COUNT(*) n FROM reviews").fetchone()["n"] == 1
+
+class TestMarketUpdatePriority:
+    """盘后日线更新：AI 优先级只决定顺序，不跳过完整更新与覆盖率校验。"""
+
+    def _stub_update_pipeline(self, monkeypatch, captured, coverage_ok=True):
+        monkeypatch.setattr(pipeline, "refresh_stock_pool", lambda *a: 0)
+        monkeypatch.setattr(pipeline, "latest_available_date",
+                            lambda *a: "2026-11-10")
+
+        def fake_update(conn, bs, start, target, priority_codes=None):
+            captured["priority_codes"] = priority_codes
+            captured["called"] = True
+            return {}
+
+        monkeypatch.setattr(pipeline, "update_bars", fake_update)
+        monkeypatch.setattr(pipeline, "update_indices", lambda *a: 0)
+        monkeypatch.setattr(
+            pipeline, "check_coverage",
+            lambda *a: (coverage_ok, 1.0 if coverage_ok else 0.5, "覆盖"))
+        monkeypatch.setattr(pipeline, "check_indices", lambda *a: (True, "指数"))
+
+    def test_priority_codes_are_passed_first_and_logged(
+            self, conn, cfg, monkeypatch, caplog):
+        captured = {}
+        self._stub_update_pipeline(monkeypatch, captured)
+        monkeypatch.setattr(pipeline, "refresh_priority_codes",
+                            lambda c: ["sh.600000", "sz.000001"])
+        with caplog.at_level("INFO", logger="nine-quarter.pipeline"):
+            target = pipeline._update_market_data(conn, cfg, "2026-11-10")
+        assert target == "2026-11-10"
+        assert captured["called"] is True
+        assert captured["priority_codes"] == ["sh.600000", "sz.000001"]
+        assert "sh.600000" in caplog.text and "sz.000001" in caplog.text
+
+    def test_priority_does_not_bypass_coverage_gate(self, conn, cfg, monkeypatch):
+        captured = {}
+        self._stub_update_pipeline(monkeypatch, captured, coverage_ok=False)
+        monkeypatch.setattr(pipeline, "refresh_priority_codes",
+                            lambda c: ["sh.600000"])
+        with pytest.raises(DataNotReadyError):
+            pipeline._update_market_data(conn, cfg, "2026-11-10")
+        # 优先集先更新，但完整更新已执行，覆盖率门禁仍然生效。
+        assert captured["priority_codes"] == ["sh.600000"]

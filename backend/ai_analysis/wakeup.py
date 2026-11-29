@@ -287,6 +287,45 @@ def normalize_actions(raw, candidate_codes, held_codes) -> list[dict]:
     return _normalize_actions_detailed(raw, candidate_codes, held_codes)[0]
 
 
+def normalize_data_priority(raw, candidate_codes, held_codes
+                            ) -> tuple[list[str], list[str]]:
+    """把 AI 的 data_priority 限制在候选+持仓白名单内，返回 (有效代码, 拒绝说明)。
+
+    缺失/空对象视为没有偏好；未知代码、非字符串、重复项一律拒绝或去重，
+    绝不把编造代码交给行情更新。只影响更新顺序，不改变任何校验门槛。
+    """
+    whitelist = set(candidate_codes or ()) | set(held_codes or ())
+    if not isinstance(raw, dict):
+        return [], []
+    spec = raw.get("data_priority")
+    if spec is None and isinstance(raw.get("codes"), list):
+        spec = raw  # 容忍直接给出 {"codes": [...]} 的形态
+    if spec is None:
+        return [], []
+    if not isinstance(spec, dict):
+        return [], ["data_priority：格式非法"]
+    codes = spec.get("codes")
+    if not isinstance(codes, list):
+        return [], ["data_priority.codes：缺少代码数组"]
+    valid: list[str] = []
+    rejected: list[str] = []
+    seen: set[str] = set()
+    for item in codes:
+        if not isinstance(item, str) or not item.strip():
+            rejected.append("data_priority：代码格式非法")
+            continue
+        code = item.strip()
+        if code not in whitelist:
+            rejected.append(f"{code}：不在候选/持仓白名单")
+            continue
+        if code in seen:
+            rejected.append(f"{code}：重复优先代码")
+            continue
+        seen.add(code)
+        valid.append(code)
+    return valid, rejected
+
+
 # ---------------------------------------------------------------- data loading
 
 def make_client(cfg: Settings) -> AIClient | None:
@@ -718,6 +757,8 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
 
         actions, rejected = _normalize_actions_detailed(
             raw, candidate_codes, list(held_map))
+        data_priority_codes, data_priority_rejected = normalize_data_priority(
+            raw, candidate_codes, list(held_map))
         feasible: list[dict] = []
         for action in actions:
             if action["action"] == "buy" and \
@@ -838,6 +879,8 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                     "quote_at": quote_at,
                     "next_review_fallback": fallback,
                     "rejected_actions": list(rejected),
+                    "data_priority": data_priority_codes,
+                    "data_priority_rejected": data_priority_rejected,
                     "prompt_version": WAKEUP_PROMPT_VERSION,
                     "model": getattr(client, "model", ""),
                 }

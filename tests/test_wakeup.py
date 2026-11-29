@@ -1303,3 +1303,65 @@ def test_wakeup_safe_isolates_exceptions(tmp_path, monkeypatch):
     monkeypatch.setattr(wakeup_mod, "run_due_wakeups",
                         lambda cfg: (_ for _ in ()).throw(RuntimeError("boom")))
     scheduler_jobs._wakeup_safe(cfg)  # 不得抛出
+
+
+# ---------------------------------------------------------------- data priority
+
+def test_wakeup_prompt_declares_optional_data_priority():
+    from backend.ai_analysis.prompts import WAKEUP_SYSTEM
+    assert "data_priority" in WAKEUP_SYSTEM
+    assert "reason" in WAKEUP_SYSTEM
+
+
+def test_normalize_data_priority_keeps_only_candidate_or_held_codes():
+    from backend.ai_analysis.wakeup import normalize_data_priority
+    codes, rejected = normalize_data_priority(
+        {"data_priority": {"codes": ["sh.600000", "sh.600001", "sz.999999"],
+                           "reason": "持仓优先"}},
+        {"sh.600000"}, {"sh.600001"})
+    assert codes == ["sh.600000", "sh.600001"]
+    assert len(rejected) == 1 and "sz.999999" in rejected[0]
+
+
+def test_normalize_data_priority_rejects_malformed_entries_and_dedupes():
+    from backend.ai_analysis.wakeup import normalize_data_priority
+    codes, rejected = normalize_data_priority(
+        {"data_priority": {"codes": ["sh.600000", "sh.600000", 123, None, ""]}},
+        {"sh.600000"}, set())
+    assert codes == ["sh.600000"]
+    assert len(rejected) == 4
+
+
+def test_normalize_data_priority_absent_or_invalid_is_safe():
+    from backend.ai_analysis.wakeup import normalize_data_priority
+    assert normalize_data_priority({"actions": []}, {"sh.600000"}, set()) == ([], [])
+    assert normalize_data_priority(None, {"sh.600000"}, set()) == ([], [])
+    codes, rejected = normalize_data_priority(
+        {"data_priority": "bad"}, {"sh.600000"}, set())
+    assert codes == []
+    assert rejected
+
+
+def test_data_priority_persisted_in_raw_output_and_audited(
+        conn, cfg, monkeypatch):
+    seed_screen(conn)
+    seed_holding(conn, "sh.600001")
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    output = {
+        "actions": [],
+        "next_review": _next_review(50),
+        "data_priority": {"codes": ["sh.600000", "sh.600001", "sh.600002"],
+                          "reason": "优先更新候选与持仓"},
+    }
+    client = FakeClient(output)
+    quotes = QuoteFeed({"sh.600000": quote(), "sh.600001": quote()})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=quotes)
+    assert result["status"] == "ok"
+
+    stored = json.loads(conn.execute(
+        "SELECT raw_output FROM ai_review_runs").fetchone()["raw_output"])
+    assert stored["output"]["data_priority"] == output["data_priority"]
+    audit = stored["audit"]
+    assert audit["data_priority"] == ["sh.600000", "sh.600001"]
+    assert any("sh.600002" in item for item in audit["data_priority_rejected"])

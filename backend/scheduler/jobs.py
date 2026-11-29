@@ -40,7 +40,13 @@ def _morning_safe(cfg: Settings) -> None:
     from ..pipeline import run_morning
     conn = connect(cfg.db_path)
     try:
-        run_morning(conn, cfg)
+        result = run_morning(conn, cfg)
+        if result.get("status") == "success":
+            market = result.get("market_info") or {}
+            log.info("上午任务完成：fills=%s，行情信息=%s",
+                     result.get("fills"), market.get("status") or "ok")
+            if (market.get("status") or "ok") != "ok":
+                log.warning("上午行情信息降级：%s", market.get("message", ""))
     except Exception:
         log.exception("上午任务异常")
     finally:

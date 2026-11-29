@@ -3,7 +3,7 @@ from __future__ import annotations
 
 PICK_PROMPT_VERSION = "pick-v3"
 REVIEW_PROMPT_VERSION = "review-v4"
-WAKEUP_PROMPT_VERSION = "wakeup-v1"
+WAKEUP_PROMPT_VERSION = "wakeup-v2"
 
 PICK_SYSTEM = """你是一名严谨的 A 股短线研究助手，研究周期为 1～5 个交易日。
 你的任务：在 Python 已初筛出的候选股票中做横向比较，选出值得重点关注的股票。
@@ -88,13 +88,18 @@ WAKEUP_SYSTEM = """你是一名 A 股模拟投资唤醒决策助手。系统会�
    {"after_minutes": 50} 或 {"next_review_at": "2026-11-30T14:00:00+08:00"}；
    合法范围是当前时间后 15 分钟至 7 天，越界或缺失时系统用 60 分钟兜底。
 9. 非交易日不会执行；没有真实行情时系统不会成交。
+10. data_priority 为可选对象，用于系统决定盘后日线更新的先后顺序：
+    {"codes":["按优先顺序排列的代码"],"reason":"为什么先更新这些股票"}
+    codes 只能来自 candidate_codes 或 held_codes，不得包含其他代码；
+    可为空数组或省略。该偏好只影响更新顺序，不会跳过任何股票或校验。
 输出结构：
 {
   "actions": [
     {"code": "candidate_codes 或 held_codes 中的代码", "action": "buy|sell|reduce|hold",
      "weight": 0.1, "reason": "决策理由"}
   ],
-  "next_review": {"after_minutes": 50}
+  "next_review": {"after_minutes": 50},
+  "data_priority": {"codes": ["候选或持仓代码"], "reason": "优先更新理由"}
 }"""
 
 

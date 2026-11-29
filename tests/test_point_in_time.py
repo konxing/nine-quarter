@@ -81,7 +81,7 @@ def test_daily_update_waits_when_benchmark_index_is_missing(conn, monkeypatch):
     monkeypatch.setattr(pipeline, "BaoStockSource", FakeBS)
     monkeypatch.setattr(pipeline, "refresh_stock_pool", lambda *a: 0)
     monkeypatch.setattr(pipeline, "latest_available_date", lambda *a: "2026-11-10")
-    monkeypatch.setattr(pipeline, "update_bars", lambda *a: {})
+    monkeypatch.setattr(pipeline, "update_bars", lambda *a, **k: {})
     monkeypatch.setattr(pipeline, "update_indices", lambda *a: 0)
     monkeypatch.setattr(pipeline, "check_coverage", lambda *a: (True, 1.0, "ok"))
     cfg = Settings()
