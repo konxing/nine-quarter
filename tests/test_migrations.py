@@ -117,10 +117,14 @@ def test_v2_database_is_backed_up_and_migrated(tmp_path):
     init_db(db)
     conn = connect(db)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
-        assert "pick_id" in columns(conn, "orders")
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert {"pick_id", "decision_at"} <= columns(conn, "orders")
+        assert "trade_at" in columns(conn, "trades")
         assert {"owner", "lease_until", "heartbeat_at", "attempt"} <= columns(conn, "job_runs")
-        assert {"decision_attempts", "review_attempts", "order_attempts"} <= tables(conn)
+        assert {
+            "decision_attempts", "review_attempts", "order_attempts",
+            "ai_wakeups", "ai_review_runs",
+        } <= tables(conn)
         assert {
             "id", "run_date", "attempt_no", "rule_version", "model",
             "prompt_version", "schema_version", "ai_temperature", "screen_json",
@@ -207,31 +211,40 @@ def test_duplicate_trade_order_id_aborts_without_data_loss(tmp_path):
         backup.close()
 
 
-def test_fresh_in_memory_schema_contains_all_v3_objects():
+def test_fresh_in_memory_schema_contains_all_v5_objects():
     conn = sqlite3.connect(":memory:")
     try:
         conn.executescript(SCHEMA)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
-        assert "pick_id" in columns(conn, "orders")
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert {"pick_id", "decision_at"} <= columns(conn, "orders")
+        assert "trade_at" in columns(conn, "trades")
         assert {"owner", "lease_until", "heartbeat_at", "attempt"} <= columns(conn, "job_runs")
-        assert {"decision_attempts", "review_attempts", "order_attempts"} <= tables(conn)
+        assert {
+            "decision_attempts", "review_attempts", "order_attempts",
+            "ai_wakeups", "ai_review_runs",
+        } <= tables(conn)
         indexes = {row[1] for row in conn.execute(
             "SELECT type,name FROM sqlite_master WHERE type='index'")}
         assert {
             "idx_job_runs_lease", "idx_orders_pick_id", "idx_trades_order_id",
             "idx_trades_date", "idx_news_publish_time",
+            "idx_ai_wakeups_status_scheduled_at", "idx_ai_review_runs_wakeup_id_run_at",
+            "idx_orders_decision_at", "idx_trades_trade_at",
         } <= indexes
     finally:
         conn.close()
 
 
-def test_fresh_file_database_is_v3_without_a_backup(tmp_path):
+def test_fresh_file_database_is_v5_without_a_backup(tmp_path):
     db = tmp_path / "nine-quarter.db"
     init_db(db)
     conn = connect(db)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
-        assert {"decision_attempts", "review_attempts", "order_attempts"} <= tables(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert {
+            "decision_attempts", "review_attempts", "order_attempts",
+            "ai_wakeups", "ai_review_runs",
+        } <= tables(conn)
     finally:
         conn.close()
     assert not (tmp_path / "backups").exists()
@@ -250,8 +263,9 @@ def test_v3_database_upgrades_to_v4_with_order_attempts(tmp_path):
     init_db(db)
     conn = connect(db)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         assert "order_attempts" in tables(conn)
+        assert {"ai_wakeups", "ai_review_runs"} <= tables(conn)
     finally:
         conn.close()
     assert len(list((tmp_path / "backups").glob("*.db"))) == 2
@@ -261,6 +275,6 @@ def test_release_version_and_schema_version_interfaces():
     from backend.migrations import SCHEMA_VERSION
     from backend.version import APP_VERSION, app_version
 
-    assert SCHEMA_VERSION == 4
-    assert APP_VERSION == "3.0.0"
-    assert app_version() == "3.0.0"
+    assert SCHEMA_VERSION == 5
+    assert APP_VERSION == "3.1.0"
+    assert app_version() == "3.1.0"

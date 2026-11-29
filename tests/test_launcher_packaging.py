@@ -29,7 +29,12 @@ class TestSelfcheckWithoutConsole:
         from launcher import __main__ as entry
         (tmp_path / "backend").mkdir()
         (tmp_path / "frontend").mkdir()
-        (tmp_path / "VERSION").write_text("3.0.0\n", encoding="utf-8")
+        (tmp_path / "VERSION").write_text("3.1.0\n", encoding="utf-8")
+        from backend.db import init_db
+
+        db = tmp_path / "data" / "nine-quarter.db"
+        init_db(db)
+        monkeypatch.setenv("DB_PATH", str(db))
         monkeypatch.setattr(sys, "argv", ["nine-quarter", "--selfcheck",
                                           "--root", str(tmp_path)])
         monkeypatch.setattr(sys, "stdout", None)
@@ -38,12 +43,12 @@ class TestSelfcheckWithoutConsole:
         assert out.exists()
         payload = json.loads(out.read_text(encoding="utf-8"))
         assert payload["root"] == str(tmp_path)
-        assert payload["version"] == "3.0.0"
+        assert payload["version"] == "3.1.0"
         assert "python_ok" in payload
         assert "node_ok" in payload
         assert "winget_ok" in payload
-        assert payload["schema_version"] == 0
+        assert payload["schema_version"] == 5
         assert payload["data_ready"] is False
-        assert "数据库" in payload["data_detail"]
+        assert payload["data_detail"] == "股票池或日线数据为空"
         assert payload["frontend_build"] is False
         assert payload["needs_setup"] is True

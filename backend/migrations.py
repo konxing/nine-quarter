@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Keep these statements free of semicolons so each can run inside the explicit
 # migration transaction as well as in the fresh-install SCHEMA script.
@@ -70,9 +70,47 @@ V4_DDL = (
     """,
 )
 
-MIGRATION_DDL = V3_DDL + V4_DDL
+V5_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS ai_wakeups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scheduled_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        source TEXT NOT NULL DEFAULT '',
+        reason TEXT DEFAULT '',
+        last_error TEXT DEFAULT '',
+        created_at TEXT NOT NULL,
+        completed_at TEXT DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ai_review_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        wakeup_id INTEGER NOT NULL,
+        run_at TEXT NOT NULL,
+        trigger TEXT NOT NULL DEFAULT '',
+        input_json TEXT NOT NULL,
+        input_sha256 TEXT NOT NULL,
+        raw_output TEXT DEFAULT '',
+        output_sha256 TEXT DEFAULT '',
+        status TEXT NOT NULL,
+        error TEXT DEFAULT '',
+        next_review_at TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ai_wakeups_status_scheduled_at "
+    "ON ai_wakeups(status, scheduled_at)",
+    "CREATE INDEX IF NOT EXISTS idx_ai_review_runs_wakeup_id_run_at "
+    "ON ai_review_runs(wakeup_id, run_at)",
+    "CREATE INDEX IF NOT EXISTS idx_orders_decision_at ON orders(decision_at)",
+    "CREATE INDEX IF NOT EXISTS idx_trades_trade_at ON trades(trade_at)",
+)
+
+MIGRATION_DDL = V3_DDL + V4_DDL + V5_DDL
 V3_SCHEMA = ";\n\n".join(V3_DDL) + ";"
 V4_SCHEMA = ";\n\n".join(V4_DDL) + ";"
+V5_SCHEMA = ";\n\n".join(V5_DDL) + ";"
 
 
 def _ensure_column(conn, table, column, ddl):
@@ -101,7 +139,7 @@ def _backup_database(conn: sqlite3.Connection, db_path: Path, version: int) -> P
 
 
 def migrate_database(db_path: Path) -> None:
-    """Back up and migrate an existing pre-V3 file database, exactly once."""
+    """Back up and migrate an existing pre-V5 file database, exactly once."""
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30)
@@ -116,6 +154,8 @@ def migrate_database(db_path: Path) -> None:
         try:
             conn.execute("BEGIN IMMEDIATE")
             _ensure_column(conn, "orders", "pick_id", "INTEGER")
+            _ensure_column(conn, "orders", "decision_at", "TEXT")
+            _ensure_column(conn, "trades", "trade_at", "TEXT")
             _ensure_column(conn, "job_runs", "owner", "TEXT DEFAULT ''")
             _ensure_column(conn, "job_runs", "lease_until", "TEXT DEFAULT ''")
             _ensure_column(conn, "job_runs", "heartbeat_at", "TEXT DEFAULT ''")
