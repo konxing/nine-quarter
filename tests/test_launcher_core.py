@@ -249,6 +249,28 @@ class TestAIConfig:
         assert msg
 
 
+class TestChildOutputEncoding:
+    def test_decode_utf8_and_windows_gbk_child_output(self):
+        assert core.decode_child_output("中文测试".encode("utf-8")) == "中文测试"
+        assert core.decode_child_output("中文测试".encode("gbk")) == "中文测试"
+
+    def test_run_step_decodes_windows_python_chinese_output(self, tmp_path):
+        lines = []
+        rc = core.run_step(
+            [sys.executable, "-c", "print('中文测试')"], tmp_path, lines.append)
+        assert rc == 0
+        assert lines == ["中文测试"]
+
+    def test_python_child_receives_utf8_io_encoding(self, tmp_path):
+        lines = []
+        rc = core.run_step(
+            [sys.executable, "-c",
+             "import os; print(os.environ.get('PYTHONIOENCODING', ''))"],
+            tmp_path, lines.append)
+        assert rc == 0
+        assert lines == ["utf-8"]
+
+
 class TestRunStep:
     def test_streams_output_and_returns_code(self, tmp_path):
         lines = []

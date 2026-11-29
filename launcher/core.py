@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import locale
 import os
 import queue
 import shutil
@@ -530,15 +531,28 @@ def _kill_tree(pid: int) -> None:
             pass
 
 
+def decode_child_output(data: bytes) -> str:
+    """Decode child-process output on Windows without corrupting Chinese text."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode(locale.getpreferredencoding(False) or "gbk",
+                           errors="replace")
+
+
 def run_step(cmd: list[str], cwd: Path, log, stop: threading.Event | None = None,
              env: dict | None = None) -> int:
     """执行命令并把输出逐行回调；stop 置位时终止整棵进程树。返回退出码。"""
+    child_env = dict(os.environ)
+    if env:
+        child_env.update(env)
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
+    child_env.setdefault("PYTHONUTF8", "1")
     try:
         proc = subprocess.Popen(
-            [str(c) for c in cmd], cwd=str(cwd), env=env,
+            [str(c) for c in cmd], cwd=str(cwd), env=child_env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", bufsize=1,
-            creationflags=_NO_WINDOW)
+            bufsize=0, creationflags=_NO_WINDOW)
     except OSError as e:
         log(f"无法启动命令：{e}")
         return -1
@@ -547,8 +561,8 @@ def run_step(cmd: list[str], cwd: Path, log, stop: threading.Event | None = None
 
     def _reader():
         try:
-            for line in proc.stdout:
-                q.put(line.rstrip("\n"))
+            for raw_line in proc.stdout:
+                q.put(decode_child_output(raw_line.rstrip(b"\r\n")))
         finally:
             q.put(None)
 
