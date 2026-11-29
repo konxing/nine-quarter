@@ -1,12 +1,14 @@
-"""模拟订单撮合：次日按真实可得价格成交，严格保留 A 股风险约束。
+"""模拟订单撮合：次日日线或带时间戳的盘中行情成交，严格保留 A 股风险约束。
 
 每张订单在独立事务内认领、计算、修改账户、记录成交并完成订单。
 认领条件与 trades(order_id) 唯一约束共同防止并发或崩溃重试重复成交。
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 import sqlite3
+from zoneinfo import ZoneInfo
 
 from ..db import transaction
 from .account import eligible_shares, get_account, get_positions, record_buy, record_sell
@@ -19,12 +21,14 @@ from .rules import (
 )
 
 log = logging.getLogger("nine-quarter.broker")
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 def create_order(conn: sqlite3.Connection, decision_date: str, code: str,
                  name: str, side: str, target_weight: float,
                  planned_shares: int, ref_price: float, reason: str,
-                 pick_id: int | None = None, commit: bool = True) -> int:
+                 pick_id: int | None = None, commit: bool = True,
+                 decision_at: str | None = None) -> int:
     # 幂等：同一决策日、同一股票、同一方向只允许一张订单。
     existing = conn.execute(
         "SELECT id FROM orders WHERE decision_date=? AND code=? AND side=? "
@@ -38,11 +42,11 @@ def create_order(conn: sqlite3.Connection, decision_date: str, code: str,
     if pending is not None:
         return pending["id"]
     cur = conn.execute(
-        "INSERT INTO orders(decision_date,code,name,side,status,target_weight,"
-        "planned_shares,ref_price,reason,pick_id,created_at,updated_at) "
-        "VALUES (?,?,?,?, 'pending',?,?,?,?,?,datetime('now'),datetime('now'))",
-        (decision_date, code, name, side, target_weight, planned_shares,
-         ref_price, reason, pick_id))
+        "INSERT INTO orders(decision_date,decision_at,code,name,side,status,"
+        "target_weight,planned_shares,ref_price,reason,pick_id,created_at,updated_at) "
+        "VALUES (?,?,?,?,?, 'pending',?,?,?,?,?,datetime('now'),datetime('now'))",
+        (decision_date, decision_at, code, name, side, target_weight,
+         planned_shares, ref_price, reason, pick_id))
     if commit:
         conn.commit()
     return cur.lastrowid
@@ -68,13 +72,42 @@ def _wait_or_expire(conn, order, expire_days: int, trade_date: str,
 
 
 def _record_trade(conn, order_id, code, side, trade_date, price, shares,
-                  costs, price_source="daily_open") -> None:
+                  costs, price_source="daily_open", trade_at=None) -> None:
     conn.execute(
-        "INSERT INTO trades(order_id,code,side,trade_date,price,shares,amount,"
-        "commission,stamp_tax,transfer_fee,price_source,created_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
-        (order_id, code, side, trade_date, price, shares, shares * price,
-         costs["commission"], costs["stamp_tax"], costs["transfer_fee"], price_source))
+        "INSERT INTO trades(order_id,code,side,trade_date,trade_at,price,shares,"
+        "amount,commission,stamp_tax,transfer_fee,price_source,created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+        (order_id, code, side, trade_date, trade_at, price, shares,
+         shares * price, costs["commission"], costs["stamp_tax"],
+         costs["transfer_fee"], price_source))
+
+
+def _aware_iso8601(value: object) -> datetime | None:
+    """只接受明确时区的 ISO-8601 时间；不替调用方猜测时区。"""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _same_day_timestamp_ok(decision_at: object, quote_at: object,
+                           trade_date: str) -> bool:
+    decision = _aware_iso8601(decision_at)
+    quote = _aware_iso8601(quote_at)
+    if decision is None or quote is None:
+        return False
+    try:
+        quote_after_decision = (
+            quote.astimezone(timezone.utc) > decision.astimezone(timezone.utc))
+        shanghai_date = quote.astimezone(_SHANGHAI).date().isoformat()
+    except (ValueError, OverflowError):
+        return False
+    return quote_after_decision and shanghai_date == trade_date
 
 
 def _latest_price_on_or_before(conn, code: str, date: str) -> float | None:
@@ -151,15 +184,19 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
             if claimed.rowcount != 1:
                 continue
             o = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
-            # 无未来价格守卫：撮合日必须严格晚于决策日。
-            if trade_date <= o["decision_date"]:
-                conn.execute(
-                    "UPDATE orders SET status='pending', updated_at=datetime('now') "
-                    "WHERE id=?", (order_id,))
-                continue
-
             code = o["code"]
             bar = bars.get(code)
+            same_day = trade_date == o["decision_date"]
+            # 同日必须有决策后的可靠行情；时间守卫不消耗失败等待日。
+            if (trade_date < o["decision_date"]
+                    or (same_day and not _same_day_timestamp_ok(
+                        o["decision_at"], bar.get("trade_at") if bar else None,
+                        trade_date))):
+                conn.execute(
+                    "UPDATE orders SET status='pending', updated_at=datetime('now') "
+                    "WHERE id=? AND status='processing'", (order_id,))
+                continue
+
             if bar is None:
                 action = _wait_or_expire(conn, o, expire_days, trade_date, "无当日行情")
                 events.append(dict(order_id=order_id, code=code, action=action,
@@ -188,7 +225,8 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                 costs = trade_costs(shares * price, "buy", **cost_kwargs)
                 record_buy(conn, code, trade_date, shares, price, costs)
                 _record_trade(conn, order_id, code, "buy", trade_date, price,
-                              shares, costs, price_source)
+                              shares, costs, price_source,
+                              trade_at=bar.get("trade_at"))
                 event = _finish_order(conn, order_id, code, "buy", trade_date,
                                       price, shares, costs)
                 events.append(event)
@@ -211,7 +249,8 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
             costs = trade_costs(shares * price, "sell", **cost_kwargs)
             record_sell(conn, code, trade_date, shares, price, costs)
             _record_trade(conn, order_id, code, "sell", trade_date, price,
-                          shares, costs, price_source)
+                          shares, costs, price_source,
+                          trade_at=bar.get("trade_at"))
             event = _finish_order(conn, order_id, code, "sell", trade_date,
                                   price, shares, costs)
             events.append(event)
