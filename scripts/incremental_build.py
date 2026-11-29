@@ -14,33 +14,57 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import InvalidVersion, Version
+except ImportError:  # A fresh venv always has pip's vendored packaging.
+    from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
+    from pip._vendor.packaging.utils import canonicalize_name
+    from pip._vendor.packaging.version import InvalidVersion, Version
 
 
 STEPS = ["python_deps", "tests", "frontend_deps", "frontend_build", "package"]
 STATE_FILE = ".build-state.json"
 STATE_VERSION = 1
 _GENERATED_DIRS = {"__pycache__", ".pytest_cache", "node_modules", ".next"}
-_GENERATED_FILES = {"icon.ico"}
-_REQUIREMENT_NAME = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
-def fingerprint(paths: list[Path]) -> str:
-    """Return SHA-256 over file contents in deterministic path order.
+def _absolute(path: Path) -> Path:
+    return Path(os.path.abspath(path))
 
-    Directories are recursive. Missing inputs and empty directories get
-    explicit markers so creating or removing an input cannot look unchanged.
-    Generated Python caches and the generated launcher icon are excluded.
-    """
+
+def _hash_field(digest, value: bytes) -> None:
+    digest.update(struct.pack(">Q", len(value)))
+    digest.update(value)
+
+
+def fingerprint(paths: list[Path], *, excluded: set[Path] | None = None) -> str:
+    """Hash canonical relative identity, entry type, length, and content records."""
+    if not paths:
+        return hashlib.sha256().hexdigest()
+    absolute_paths = [_absolute(Path(path)) for path in paths]
+    if len(absolute_paths) == 1:
+        path = absolute_paths[0]
+        base = path if path.is_dir() else path.parent
+    else:
+        base = Path(os.path.commonpath([str(path) for path in absolute_paths]))
+        if base in absolute_paths and base.is_file():
+            base = base.parent
+    exclusions = {os.path.normcase(str(_absolute(path))) for path in excluded or set()}
+
     digest = hashlib.sha256()
-    entries: list[tuple[Path, bool]] = []
-    for raw_path in paths:
-        path = Path(raw_path)
+    entries: list[tuple[Path, str]] = []
+    for path in absolute_paths:
         if path.is_file():
-            entries.append((path, True))
+            entries.append((path, "file"))
         elif path.is_dir():
             files = [
                 candidate
@@ -48,37 +72,43 @@ def fingerprint(paths: list[Path]) -> str:
                 if candidate.is_file()
                 and not any(part in _GENERATED_DIRS for part in candidate.relative_to(path).parts)
                 and candidate.suffix not in {".pyc", ".pyo"}
-                and candidate.name not in _GENERATED_FILES
+                and os.path.normcase(str(candidate)) not in exclusions
             ]
             if files:
-                entries.extend((candidate, True) for candidate in files)
+                entries.extend((candidate, "file") for candidate in files)
             else:
-                entries.append((path, False))
+                entries.append((path, "directory"))
         else:
-            entries.append((path, False))
+            entries.append((path, "missing"))
 
-    for path, exists in sorted(entries, key=lambda item: str(item[0]).casefold()):
-        if not exists:
-            digest.update(b"\0MISSING_OR_EMPTY\0")
-            digest.update(str(path).encode("utf-8"))
-            continue
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
+    def identity(path: Path) -> str:
+        return path.relative_to(base).as_posix()
+
+    for path, kind in sorted(entries, key=lambda item: (identity(item[0]).casefold(), identity(item[0]))):
+        _hash_field(digest, kind.encode("ascii"))
+        _hash_field(digest, identity(path).encode("utf-8"))
+        if kind == "file":
+            _hash_field(digest, str(path.stat().st_size).encode("ascii"))
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        digest.update(b"\0")
     return digest.hexdigest()
 
 
 def _input_hashes(root: Path) -> dict[str, str]:
     """Define the input groups exactly as design section 4 requires."""
+    launcher_inputs = [root / "launcher"]
+    launcher_exclusions = {root / "launcher" / "icon.ico"}
     return {
         "python_deps": fingerprint([root / "requirements.txt"]),
         "tests": fingerprint([
             root / "backend",
-            root / "launcher",
+            *launcher_inputs,
             root / "tests",
             root / "requirements.txt",
             root / "VERSION",
-        ]),
+        ], excluded=launcher_exclusions),
         "frontend_deps": fingerprint([
             root / "frontend" / "package.json",
             root / "frontend" / "package-lock.json",
@@ -92,11 +122,11 @@ def _input_hashes(root: Path) -> dict[str, str]:
             root / "VERSION",
         ]),
         "package": fingerprint([
-            root / "launcher",
+            *launcher_inputs,
             root / "launcher_entry.py",
             root / "build_exe.py",
             root / "VERSION",
-        ]),
+        ], excluded=launcher_exclusions),
     }
 
 
@@ -114,7 +144,7 @@ def plan_steps(
 
     if not artifacts.get("venv", False) or not artifacts.get("python_deps", True):
         planned.add("python_deps")
-    if not artifacts.get("next", False) or not artifacts.get("npm", True):
+    if not artifacts.get("frontend_deps", False) or not artifacts.get("npm", True):
         planned.add("frontend_deps")
     if not artifacts.get("build_id", False):
         planned.add("frontend_build")
@@ -134,24 +164,20 @@ def plan_steps(
 
 
 def _normalize_name(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
+    return canonicalize_name(name)
 
 
-def _requirement_names(root: Path) -> list[str]:
-    path = root / "requirements.txt"
+def _requirements(root: Path) -> list[Requirement] | None:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    names: list[str] = []
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("-"):
-            continue
-        match = _REQUIREMENT_NAME.match(line)
-        if match:
-            names.append(_normalize_name(match.group(1)))
-    return names
+        lines = (root / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        requirements = [
+            Requirement(line.strip())
+            for line in lines
+            if line.strip() and not line.lstrip().startswith(("#", "-"))
+        ]
+        return requirements
+    except (OSError, InvalidRequirement):
+        return None
 
 
 def _venv_python(root: Path) -> Path:
@@ -167,43 +193,215 @@ def _site_packages(root: Path) -> list[Path]:
     return sorted((venv / "lib").glob("python*/site-packages"), reverse=True)
 
 
-def _installed_distributions(root: Path) -> set[str]:
-    installed: set[str] = set()
+def _usable_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _valid_build_id(root: Path) -> bool:
+    try:
+        return bool((root / ".next" / "BUILD_ID").read_text(encoding="utf-8").strip())
+    except (OSError, UnicodeError):
+        return False
+
+
+def _valid_executable(path: Path) -> bool:
+    """Check the Windows PE headers and bounds of all declared section data."""
+    try:
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            dos = stream.read(64)
+            if len(dos) != 64 or dos[:2] != b"MZ":
+                return False
+            pe_offset = struct.unpack_from("<I", dos, 0x3C)[0]
+            if pe_offset < 64 or pe_offset + 24 > size:
+                return False
+            stream.seek(pe_offset)
+            if stream.read(4) != b"PE\0\0":
+                return False
+            coff = stream.read(20)
+            if len(coff) != 20:
+                return False
+            machine, sections = struct.unpack_from("<HH", coff)
+            optional_size = struct.unpack_from("<H", coff, 16)[0]
+            if machine not in {0x14C, 0x8664, 0xAA64} or not 0 < sections <= 96:
+                return False
+            optional_offset = pe_offset + 24
+            if optional_offset + optional_size > size:
+                return False
+            stream.seek(optional_offset)
+            if stream.read(2) not in {b"\x0b\x01", b"\x0b\x02"}:
+                return False
+            section_offset = optional_offset + optional_size
+            if section_offset + sections * 40 > size:
+                return False
+            stream.seek(section_offset)
+            for _ in range(sections):
+                section = stream.read(40)
+                raw_size, raw_offset = struct.unpack_from("<II", section, 16)
+                if raw_size and (raw_offset > size or raw_size > size - raw_offset):
+                    return False
+            return True
+    except (OSError, struct.error):
+        return False
+
+
+def _distribution(root: Path, name: str):
     for site in _site_packages(root):
         try:
-            distributions = importlib.metadata.distributions(path=[str(site)])
-            for distribution in distributions:
-                name = distribution.metadata.get("Name")
-                if name:
-                    installed.add(_normalize_name(name))
+            for distribution in importlib.metadata.distributions(path=[str(site)]):
+                if _normalize_name(distribution.metadata.get("Name", "")) == _normalize_name(name):
+                    return distribution
         except (OSError, ValueError):
             continue
-    return installed
+    return None
+
+
+def _distribution_has_module(distribution) -> bool:
+    try:
+        files = distribution.files or []
+        for entry in files:
+            parts = entry.parts
+            if not parts or parts[0].endswith((".dist-info", ".egg-info", ".data")):
+                continue
+            if entry.suffix in {".py", ".so", ".pyd"} and "__pycache__" not in parts:
+                if _usable_file(distribution.locate_file(entry)):
+                    return True
+        top_level = distribution.read_text("top_level.txt") or ""
+        for name in top_level.splitlines():
+            if not re.fullmatch(r"[A-Za-z_]\w*", name):
+                continue
+            parent = distribution.locate_file("")
+            if _usable_file(parent / name / "__init__.py") or _usable_file(parent / f"{name}.py"):
+                return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _python_dependencies_ready(root: Path) -> bool:
+    if not _usable_file(_venv_python(root)):
+        return False
+    requirements = _requirements(root)
+    if requirements is None:
+        return False
+    for requirement in requirements:
+        if requirement.marker is not None and not requirement.marker.evaluate():
+            continue
+        distribution = _distribution(root, requirement.name)
+        if distribution is None or not _distribution_has_module(distribution):
+            return False
+        try:
+            if not requirement.specifier.contains(Version(distribution.version), prereleases=True):
+                return False
+        except InvalidVersion:
+            return False
+    return True
 
 
 def _pyinstaller_installed(root: Path) -> bool:
-    if "pyinstaller" in _installed_distributions(root):
-        return True
-    return any((site / "PyInstaller" / "__init__.py").is_file() for site in _site_packages(root))
+    return _usable_file(_venv_python(root)) and any(
+        _usable_file(site / "PyInstaller" / "__init__.py") for site in _site_packages(root)
+    )
 
 
 def _npm_name() -> str:
     return "npm.cmd" if os.name == "nt" else "npm"
 
 
+def _frontend_direct_dependencies(root: Path) -> set[str] | None:
+    try:
+        manifest = json.loads((root / "package.json").read_text(encoding="utf-8"))
+        lock = json.loads((root / "package-lock.json").read_text(encoding="utf-8"))
+        manifest_deps = {}
+        lock_deps = {}
+        for section in ("dependencies", "devDependencies", "optionalDependencies"):
+            value = manifest.get(section, {})
+            if not isinstance(value, dict):
+                return None
+            manifest_deps.update(value)
+        packages = lock.get("packages")
+        if isinstance(packages, dict) and isinstance(packages.get(""), dict):
+            for section in ("dependencies", "devDependencies", "optionalDependencies"):
+                value = packages[""].get(section, {})
+                if not isinstance(value, dict):
+                    return None
+                lock_deps.update(value)
+        else:
+            lock_deps = lock.get("dependencies", {})
+            if not isinstance(lock_deps, dict):
+                return None
+        return {str(name) for name in manifest_deps} | {str(name) for name in lock_deps}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _frontend_dependencies_installed(root: Path) -> bool:
+    expected = _frontend_direct_dependencies(root)
+    if expected is None or not (root / "node_modules").is_dir():
+        return False
+    environment = os.environ.copy()
+    environment.update({
+        "npm_config_offline": "true",
+        "npm_config_ignore_scripts": "true",
+        "npm_config_audit": "false",
+        "npm_config_fund": "false",
+        "npm_config_update_notifier": "false",
+        "npm_config_progress": "false",
+        "npm_config_userconfig": os.devnull,
+        "npm_config_globalconfig": os.devnull,
+    })
+    command = [
+        _npm_name(), "ls", "--depth=0", "--json", "--offline", "--ignore-scripts",
+    ]
+    try:
+        with tempfile.TemporaryDirectory(prefix="nq-npm-probe-") as cache:
+            environment["npm_config_cache"] = cache
+            completed = subprocess.run(
+                command,
+                cwd=str(root),
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        if completed.returncode != 0:
+            return False
+        payload = json.loads(completed.stdout)
+        if not isinstance(payload, dict) or payload.get("problems"):
+            return False
+        installed = payload.get("dependencies", {})
+        if not isinstance(installed, dict):
+            return False
+        return all(
+            isinstance(installed.get(name), dict)
+            and bool(installed[name].get("version"))
+            for name in expected
+        )
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+        return False
+
+
 def _artifacts(root: Path) -> dict[str, bool]:
     venv_python = _venv_python(root)
-    venv_ready = venv_python.is_file()
-    installed = _installed_distributions(root)
-    requirements = _requirement_names(root)
+    venv_ready = _usable_file(venv_python)
+    npm_ready = shutil.which(_npm_name()) is not None
+    frontend_deps = (
+        npm_ready
+        and (root / "frontend" / "node_modules" / "next").is_dir()
+        and _frontend_dependencies_installed(root / "frontend")
+    )
     return {
         "venv": venv_ready,
-        "python_deps": venv_ready and all(name in installed for name in requirements),
-        "next": (root / "frontend" / "node_modules" / "next").is_dir(),
-        "build_id": (root / "frontend" / ".next" / "BUILD_ID").is_file(),
-        "exe": (root / "nine-quarter.exe").is_file(),
+        "python_deps": _python_dependencies_ready(root),
+        "frontend_deps": frontend_deps,
+        "build_id": _valid_build_id(root / "frontend"),
+        "exe": _valid_executable(root / "nine-quarter.exe"),
         "pyinstaller": venv_ready and _pyinstaller_installed(root),
-        "npm": shutil.which(_npm_name()) is not None,
+        "npm": npm_ready,
     }
 
 
@@ -230,19 +428,19 @@ def _run_command(command: list[str], cwd: Path) -> int:
 
 
 def _ensure_venv(root: Path) -> int:
-    if _venv_python(root).is_file():
+    if _usable_file(_venv_python(root)):
         return 0
     print("[venv] Creating .venv", flush=True)
     command = _base_python_command()
     result = _run_command(command, root)
-    if result != 0 or not _venv_python(root).is_file():
+    if result != 0 or not _usable_file(_venv_python(root)):
         if command[0] != sys.executable:
             print("[venv] Retrying with the current Python interpreter", flush=True)
             result = _run_command([sys.executable, "-m", "venv", ".venv"], root)
     if result != 0:
         return result
-    if not _venv_python(root).is_file():
-        print("ERROR: virtual environment Python is still missing.", file=sys.stderr, flush=True)
+    if not _usable_file(_venv_python(root)):
+        print("ERROR: virtual environment Python is still missing or empty.", file=sys.stderr, flush=True)
         return 1
     return 0
 
@@ -257,19 +455,26 @@ def _load_state(root: Path) -> tuple[dict, dict[str, str], bool]:
         return _empty_state(), {}, True
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict) or payload.get("version") != STATE_VERSION:
-            raise ValueError("unsupported state format")
-        steps = payload.get("steps")
+        if not isinstance(payload, dict) or set(payload) != {"version", "steps"}:
+            raise ValueError("unsupported state schema")
+        if type(payload["version"]) is not int or payload["version"] != STATE_VERSION:
+            raise ValueError("unsupported state version")
+        steps = payload["steps"]
         if not isinstance(steps, dict):
             raise ValueError("missing steps object")
         hashes: dict[str, str] = {}
         for step, entry in steps.items():
-            if step not in STEPS or not isinstance(entry, dict):
+            if step not in STEPS or not isinstance(entry, dict) or set(entry) != {"sha256", "success_at"}:
                 raise ValueError("invalid step entry")
-            digest = entry.get("sha256")
-            succeeded_at = entry.get("success_at")
-            if not isinstance(digest, str) or not isinstance(succeeded_at, str) or not succeeded_at:
-                raise ValueError("incomplete step entry")
+            digest = entry["sha256"]
+            succeeded_at = entry["success_at"]
+            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None:
+                raise ValueError("invalid SHA-256 digest")
+            if not isinstance(succeeded_at, str) or not succeeded_at:
+                raise ValueError("invalid success timestamp")
+            timestamp = datetime.fromisoformat(succeeded_at.replace("Z", "+00:00"))
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                raise ValueError("success timestamp must include a timezone")
             hashes[step] = digest
         return payload, hashes, True
     except (OSError, ValueError, TypeError) as exc:
@@ -324,8 +529,8 @@ def _step_reason(
     artifact_names = {
         "python_deps": ("venv", "python_deps"),
         "tests": ("venv", "python_deps"),
-        "frontend_deps": ("next", "npm"),
-        "frontend_build": ("next", "build_id"),
+        "frontend_deps": ("frontend_deps", "npm"),
+        "frontend_build": ("frontend_deps", "build_id"),
         "package": ("exe", "pyinstaller"),
     }
     missing = [name for name in artifact_names[step] if not artifacts.get(name, True)]
@@ -359,6 +564,18 @@ def _python_for_build(root: Path) -> Path:
     if current.is_file() and current.resolve() == venv_python.resolve():
         return current
     return venv_python
+
+
+def _step_postcondition(step: str, root: Path) -> bool:
+    if step == "python_deps":
+        return _python_dependencies_ready(root)
+    if step == "frontend_deps":
+        return _frontend_dependencies_installed(root / "frontend")
+    if step == "frontend_build":
+        return _valid_build_id(root / "frontend")
+    if step == "package":
+        return _pyinstaller_installed(root) and _valid_executable(root / "nine-quarter.exe")
+    return True
 
 
 def run_build(root: Path, force: bool = False) -> int:
@@ -407,6 +624,10 @@ def run_build(root: Path, force: bool = False) -> int:
                 if result != 0:
                     print(f"ERROR: {step} failed while installing PyInstaller (exit {result}).", file=sys.stderr, flush=True)
                     return result
+                artifacts["pyinstaller"] = _pyinstaller_installed(root)
+                if not artifacts["pyinstaller"]:
+                    print("ERROR: PyInstaller installation exited zero but its module is missing or empty.", file=sys.stderr, flush=True)
+                    return 1
             command = [str(python), "build_exe.py"]
             cwd = root
 
@@ -414,6 +635,9 @@ def run_build(root: Path, force: bool = False) -> int:
         if result != 0:
             print(f"ERROR: {step} failed with exit code {result}.", file=sys.stderr, flush=True)
             return result
+        if not _step_postcondition(step, root):
+            print(f"ERROR: {step} exited zero but its required output or dependency state is invalid.", file=sys.stderr, flush=True)
+            return 1
 
         state["steps"][step] = {
             "sha256": hashes[step],
