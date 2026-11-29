@@ -43,5 +43,7 @@ class TestSelfcheckWithoutConsole:
         assert "node_ok" in payload
         assert "winget_ok" in payload
         assert payload["schema_version"] == 0
+        assert payload["data_ready"] is False
+        assert "数据库" in payload["data_detail"]
         assert payload["frontend_build"] is False
         assert payload["needs_setup"] is True

@@ -171,7 +171,7 @@ class App(tk.Tk):
         if not (st.python_ok and st.node_ok and st.venv_python and st.python_deps
                 and st.node_modules and st.npm_ok and st.frontend_build):
             return 0
-        if st.bars <= 0:
+        if not st.data_ready:
             return 1
         if not st.ai.get("configured"):
             return 2
@@ -251,12 +251,13 @@ class App(tk.Tk):
             self._label(box, "首次回填约 15～20 分钟，可中断，重跑会续传。",
                         size=9, color=SUB).pack(anchor="w", pady=(2, 10))
             self._pill(box, "数据库", st.db_exists)
-            self._pill(box, "日线数据", st.bars > 0, f"{st.bars} 条 / {st.stocks} 只")
+            self._pill(box, "日线数据", st.data_ready, f"{st.bars} 条 / {st.stocks} 只")
+            self._label(box, st.data_detail, size=9,
+                        color=OK if st.data_ready else WARN).pack(anchor="w", pady=(4, 0))
             btns = tk.Frame(box, bg=CARD)
             btns.pack(fill="x", pady=(14, 0))
             self._button(btns, "初始化并回填", self._task_data, primary=True).pack(side="left")
             self._button(btns, "中止", self._request_stop, width=8).pack(side="left", padx=8)
-            self._button(btns, "跳过", lambda: self._goto(2), width=8).pack(side="left")
         elif self._step == 2:
             self._label(box, "AI 配置", size=13, bold=True).pack(anchor="w")
             self._label(box, "未配置也能运行，但不会产生 AI 选股与订单。",
@@ -280,7 +281,7 @@ class App(tk.Tk):
             self._pill(box, "后端依赖", st.python_deps)
             self._pill(box, "前端依赖", st.node_modules)
             self._pill(box, "前端生产构建", st.frontend_build)
-            self._pill(box, "行情数据", st.bars > 0, f"{st.bars} 条")
+            self._pill(box, "行情数据", st.data_ready, f"{st.bars} 条")
             self._pill(box, "AI 配置", bool(st.ai.get("configured")),
                        st.ai.get("model") or "未配置")
             btns = tk.Frame(box, bg=CARD)

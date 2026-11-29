@@ -19,6 +19,7 @@ from .collector import (
     upsert_index_bars,
     upsert_stocks,
 )
+from .validate import check_coverage, check_indices
 
 log = logging.getLogger("nine-quarter.update")
 
@@ -106,4 +107,14 @@ def run_initial(conn: sqlite3.Connection, cfg, today: str | None = None) -> dict
         stats["data_end"] = end
         stats["bars"] = update_bars(conn, bs, start, end)
         stats["indices"] = update_indices(conn, bs, start, end, cfg.index_codes)
+    coverage_ok, coverage, coverage_detail = check_coverage(
+        conn, end, cfg.min_data_coverage)
+    indices_ok, indices_detail = check_indices(conn, end, cfg.index_codes)
+    ready = coverage_ok and indices_ok
+    stats["readiness"] = {
+        "ready": ready, "coverage": coverage,
+        "detail": f"{coverage_detail}；{indices_detail}",
+    }
+    if not ready:
+        raise DataSourceError(stats["readiness"]["detail"])
     return stats

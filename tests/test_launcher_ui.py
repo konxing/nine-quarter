@@ -31,10 +31,13 @@ def app(tmp_path, monkeypatch):
 
 
 def _status(root, **kw):
+    if kw.get("bars") == 0 and "data_ready" not in kw:
+        kw["data_ready"] = False
     st = core.Status(root=root, venv_python=root / ".venv" / "Scripts" / "python.exe",
                      python_ok=True, node_ok=True, winget_ok=True,
                      python_deps=True, node_modules=True, npm_ok=True, db_exists=True,
                      frontend_build=True, bars=100, stocks=10,
+                     data_ready=True, data_coverage=1.0, data_detail="覆盖率 100%",
                      ai={"configured": True, "model": "ep-1", "key_configured": True,
                          "key_masked": "****1234", "base_url": "https://x", "source": "db"})
     for k, v in kw.items():
@@ -98,6 +101,13 @@ class TestWizard:
     def test_lands_on_data_step_when_no_bars(self, app, tmp_path):
         app._apply_status(_status(tmp_path, bars=0), initial=True)
         app.update()
+        assert app._step == 1
+
+    def test_partial_backfill_stays_on_data_step(self, app, tmp_path):
+        status = _status(tmp_path, bars=80, data_ready=False,
+                         data_coverage=0.8, data_detail="覆盖率 80%")
+        app._apply_status(status, initial=True)
+        assert status.needs_setup is True
         assert app._step == 1
 
     def test_missing_python_returns_to_environment_step(self, app, tmp_path):

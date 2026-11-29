@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import queue
@@ -19,10 +20,13 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 BACKEND_PORT = 8000
 FRONTEND_PORT = 3100
 ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
+MIN_DATA_COVERAGE = 0.90
+INDEX_CODES = ("sh.000001", "sh.000300", "sz.399006")
 _REQUIRED_MODULES = ("fastapi", "uvicorn", "baostock", "akshare", "apscheduler",
                      "httpx", "pandas", "dotenv")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -375,6 +379,66 @@ def python_deps_ok(py: Path) -> bool:
         return False
 
 
+def data_readiness(db_path: Path | str) -> dict:
+    """Read-only completion gate: latest-day coverage plus every benchmark index."""
+    db_path = Path(db_path)
+    state = {
+        "ready": False, "active": 0, "have": 0, "coverage": 0.0,
+        "latest_date": None, "missing_indices": list(INDEX_CODES),
+        "expected_date": None, "detail": "数据库不存在",
+    }
+    if not db_path.is_file():
+        return state
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            active = conn.execute(
+                "SELECT COUNT(*) FROM stocks WHERE type='1' AND status='1'").fetchone()[0]
+            latest = conn.execute("SELECT MAX(date) FROM daily_bars").fetchone()[0]
+            state["active"] = active
+            state["latest_date"] = latest
+            if not active or not latest:
+                state["detail"] = "股票池或日线数据为空"
+                return state
+            today = dt.datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+            expected = conn.execute(
+                "SELECT MAX(date) FROM trade_calendar "
+                "WHERE is_trading_day=1 AND date<=?", (today,)).fetchone()[0]
+            state["expected_date"] = expected
+            if not expected:
+                state["detail"] = "交易日历缺失，无法确认数据新鲜度"
+                return state
+            if latest != expected:
+                state["detail"] = f"数据不是最新交易日：应为 {expected}，实际 {latest}"
+                return state
+            have = conn.execute(
+                "SELECT COUNT(DISTINCT b.code) FROM daily_bars b "
+                "JOIN stocks s ON s.code=b.code "
+                "WHERE b.date=? AND s.type='1' AND s.status='1'", (latest,)).fetchone()[0]
+            coverage = have / active
+            missing = []
+            for code in INDEX_CODES:
+                row = conn.execute(
+                    "SELECT 1 FROM index_bars WHERE code=? AND date=? AND close IS NOT NULL",
+                    (code, latest)).fetchone()
+                if row is None:
+                    missing.append(code)
+            state.update(have=have, coverage=coverage, missing_indices=missing)
+            state["ready"] = coverage >= MIN_DATA_COVERAGE and not missing
+            detail = f"{latest} 覆盖率 {have}/{active} = {coverage:.1%}"
+            if missing:
+                detail += f"；指数缺失：{', '.join(missing)}"
+            elif coverage < MIN_DATA_COVERAGE:
+                detail += f"；要求至少 {MIN_DATA_COVERAGE:.0%}"
+            state["detail"] = detail
+            return state
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        state["detail"] = f"数据校验失败：{exc}"
+        return state
+
+
 @dataclass
 class Status:
     root: Path
@@ -391,6 +455,9 @@ class Status:
     version: str = "unknown"
     bars: int = 0
     stocks: int = 0
+    data_ready: bool = False
+    data_coverage: float = 0.0
+    data_detail: str = "尚未校验"
     ai: dict = field(default_factory=dict)
     backend_open: bool = False
     frontend_open: bool = False
@@ -401,7 +468,7 @@ class Status:
     def needs_setup(self) -> bool:
         return not (self.python_ok and self.node_ok and self.python_deps
                     and self.node_modules and self.npm_ok
-                    and self.frontend_build and self.bars > 0
+                    and self.frontend_build and self.data_ready
                     and self.ai.get("configured"))
 
 
@@ -433,6 +500,7 @@ def detect(root: Path) -> Status:
             backend_ready = False
     python_ok = python_runtime_ok()
     node_ok = node_runtime_ok()
+    data_state = data_readiness(db)
     return Status(
         root=root, python_ok=python_ok, node_ok=node_ok,
         winget_ok=winget_executable() is not None, venv_python=py,
@@ -442,6 +510,8 @@ def detect(root: Path) -> Status:
         frontend_build=frontend_built(root),
         db_exists=db_exists, schema_version=schema_version,
         version=release_version(root), bars=bars, stocks=stocks,
+        data_ready=data_state["ready"], data_coverage=data_state["coverage"],
+        data_detail=data_state["detail"],
         ai=read_ai_config(root),
         backend_open=backend_open, frontend_open=frontend_open,
         backend_ready=backend_ready,
@@ -545,7 +615,16 @@ def backfill_data(root: Path, log, stop=None) -> int:
     py = venv_python(Path(root))
     if py is None:
         return -1
-    return run_step([str(py), "-m", "backend.cli", "backfill"], Path(root), log, stop)
+    rc = run_step([str(py), "-m", "backend.cli", "backfill"], Path(root), log, stop)
+    if rc != 0:
+        return rc
+    state = data_readiness(_db_path(Path(root)))
+    log(f"数据校验：{state['detail']}")
+    if not state["ready"]:
+        log("数据未完整，暂不能进入 AI 配置；请重跑回填补齐缺失数据。")
+        return -1
+    log("数据校验通过，可以进入 AI 配置。")
+    return 0
 
 
 def refresh_stock_info(root: Path, log, stop=None) -> int:

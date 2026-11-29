@@ -30,6 +30,29 @@ def _free_port():
     return p
 
 
+def _seed_data_db(root, have=10, indices=("sh.000001", "sh.000300", "sz.399006")):
+    db = root / "data" / "nine-quarter.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    db.unlink(missing_ok=True)
+    c = sqlite3.connect(db)
+    c.executescript(
+        "CREATE TABLE stocks(code TEXT,type TEXT,status TEXT);"
+        "CREATE TABLE daily_bars(code TEXT,date TEXT,close REAL);"
+        "CREATE TABLE index_bars(code TEXT,date TEXT,close REAL);"
+        "CREATE TABLE trade_calendar(date TEXT,is_trading_day INTEGER);"
+        "CREATE TABLE app_settings(key TEXT PRIMARY KEY,value TEXT,updated_at TEXT);"
+        "INSERT INTO trade_calendar VALUES ('2026-11-10',1);")
+    c.executemany("INSERT INTO stocks VALUES (?, '1', '1')",
+                  [(f"sh.{600000+i}",) for i in range(10)])
+    c.executemany("INSERT INTO daily_bars VALUES (?, '2026-11-10', 10)",
+                  [(f"sh.{600000+i}",) for i in range(have)])
+    c.executemany("INSERT INTO index_bars VALUES (?, '2026-11-10', 4000)",
+                  [(code,) for code in indices])
+    c.commit()
+    c.close()
+    return db
+
+
 class TestDetect:
     def test_empty_project_reports_missing_everything(self, root, monkeypatch):
         for k in ("AI_BASE_URL", "AI_API_KEY", "AI_MODEL", "ARK_API_KEY"):
@@ -101,6 +124,59 @@ class TestDetect:
         assert st.db_exists is True
         assert st.bars == 2
         assert st.stocks == 1
+
+    def test_data_ready_requires_full_coverage_and_indices(self, root):
+        db = _seed_data_db(root, have=10)
+        state = core.data_readiness(db)
+        assert state["ready"] is True
+        assert state["coverage"] == 1.0
+        assert state["missing_indices"] == []
+
+        db = _seed_data_db(root, have=8)
+        state = core.data_readiness(db)
+        assert state["ready"] is False
+        assert state["coverage"] == pytest.approx(0.8)
+        assert "80" in state["detail"]
+
+        db = _seed_data_db(root, have=10, indices=("sh.000001", "sh.000300"))
+        state = core.data_readiness(db)
+        assert state["ready"] is False
+        assert state["missing_indices"] == ["sz.399006"]
+
+    def test_stale_latest_day_is_not_ready(self, root):
+        db = _seed_data_db(root, have=10)
+        c = sqlite3.connect(db)
+        c.execute("UPDATE daily_bars SET date='2026-11-09'")
+        c.execute("UPDATE index_bars SET date='2026-11-09'")
+        c.commit()
+        c.close()
+        state = core.data_readiness(db)
+        assert state["ready"] is False
+        assert "最新" in state["detail"]
+
+    def test_detect_reports_data_readiness(self, root):
+        _seed_data_db(root, have=8)
+        status = core.detect(root)
+        assert status.bars == 8
+        assert status.data_ready is False
+        assert status.data_coverage == pytest.approx(0.8)
+
+    def test_backfill_refuses_to_finish_with_incomplete_data(self, root, monkeypatch):
+        db = _seed_data_db(root, have=8)
+        messages = []
+        monkeypatch.setattr(core, "venv_python", lambda root: Path("python.exe"))
+        monkeypatch.setattr(core, "run_step", lambda *a, **k: 0)
+        assert core.backfill_data(root, messages.append) == -1
+        assert any("覆盖率" in message for message in messages)
+        assert core.data_readiness(db)["ready"] is False
+
+    def test_backfill_finishes_only_when_data_is_ready(self, root, monkeypatch):
+        _seed_data_db(root, have=10)
+        messages = []
+        monkeypatch.setattr(core, "venv_python", lambda root: Path("python.exe"))
+        monkeypatch.setattr(core, "run_step", lambda *a, **k: 0)
+        assert core.backfill_data(root, messages.append) == 0
+        assert any("数据校验通过" in message for message in messages)
 
     def test_port_open_false_when_nothing_listening(self):
         assert core.port_open(_free_port()) is False

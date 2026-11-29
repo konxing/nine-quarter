@@ -3,7 +3,9 @@ import sqlite3
 
 import pytest
 
+from backend.data_sources import update
 from backend.data_sources.update import update_bars
+from backend.config import Settings
 from backend.db import SCHEMA
 
 
@@ -29,6 +31,61 @@ def conn():
     c.commit()
     yield c
     c.close()
+
+
+class _BS:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _stub_initial(monkeypatch, end="2026-11-09"):
+    monkeypatch.setattr(update, "BaoStockSource", _BS)
+    monkeypatch.setattr(update, "ensure_calendar", lambda *a: 0)
+    monkeypatch.setattr(update, "refresh_stock_pool", lambda *a: 0)
+    monkeypatch.setattr(update, "latest_available_date", lambda *a: end)
+    monkeypatch.setattr(update, "update_bars", lambda *a: {})
+    monkeypatch.setattr(update, "update_indices", lambda *a: 0)
+
+
+class TestInitialReadiness:
+    def test_rejects_incomplete_coverage(self, conn, monkeypatch):
+        from backend.data_sources.baostock_source import DataSourceError
+
+        _stub_initial(monkeypatch)
+        conn.execute(
+            "INSERT INTO daily_bars(code,date,close,trade_status) "
+            "VALUES ('sh.600000','2026-11-09',10.0,1)")
+        conn.commit()
+        with pytest.raises(DataSourceError, match="覆盖率"):
+            update.run_initial(conn, Settings(), today="2026-11-09")
+
+    def test_rejects_missing_benchmark_index(self, conn, monkeypatch):
+        from backend.data_sources.baostock_source import DataSourceError
+
+        _stub_initial(monkeypatch)
+        conn.executemany(
+            "INSERT INTO daily_bars(code,date,close,trade_status) "
+            "VALUES (?, '2026-11-09',10.0,1)",
+            [("sh.600000",), ("sz.000001",)])
+        conn.commit()
+        with pytest.raises(DataSourceError, match="指数"):
+            update.run_initial(conn, Settings(), today="2026-11-09")
+
+    def test_returns_stats_when_ready(self, conn, monkeypatch):
+        _stub_initial(monkeypatch)
+        conn.executemany(
+            "INSERT INTO daily_bars(code,date,close,trade_status) "
+            "VALUES (?, '2026-11-09',10.0,1)",
+            [("sh.600000",), ("sz.000001",)])
+        conn.executemany(
+            "INSERT INTO index_bars(code,date,close) VALUES (?, '2026-11-09',4000)",
+            [("sh.000001",), ("sh.000300",), ("sz.399006",)])
+        conn.commit()
+        stats = update.run_initial(conn, Settings(), today="2026-11-09")
+        assert stats["readiness"]["ready"] is True
 
 
 class TestResume:
