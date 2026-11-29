@@ -1,0 +1,962 @@
+"""AI 自主唤醒：时间解析、动作白名单、到期/租约、真实行情执行与复盘排程。
+
+所有 AI 与行情调用均以受控假对象替换，测试绝不访问真实网络。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from backend.ai_analysis.client import AIError
+from backend.config import Settings
+from backend.db import SCHEMA, connect
+from backend.review.review_pipeline import run_review
+from backend.runtime.jobs import acquire_job
+from backend.simulation.account import ensure_account, record_buy
+from backend.simulation.rules import trade_costs
+from backend.runtime.provenance import canonical_json, sha256_json
+
+SH = ZoneInfo("Asia/Shanghai")
+NOW = datetime(2026, 11, 30, 10, 0, tzinfo=SH)  # Monday, trading day
+
+
+# ---------------------------------------------------------------- fixtures
+
+@pytest.fixture
+def conn():
+    c = sqlite3.connect(":memory:")
+    c.row_factory = sqlite3.Row
+    c.executescript(SCHEMA)
+    ensure_account(c, 100000)
+    c.execute("INSERT INTO stocks(code,code_num,name,industry,type,status,updated_at) "
+              "VALUES ('sh.600000','600000','浦发','银行','1','1','now')")
+    c.execute("INSERT INTO stocks(code,code_num,name,industry,type,status,updated_at) "
+              "VALUES ('sh.600001','600001','邯郸','钢铁','1','1','now')")
+    c.executemany("INSERT INTO trade_calendar(date,is_trading_day) VALUES (?,?)", [
+        ("2026-11-26", 1), ("2026-11-27", 1), ("2026-11-28", 0),
+        ("2026-11-29", 0), ("2026-11-30", 1), ("2026-12-01", 1),
+        ("2026-12-02", 1), ("2026-12-03", 1), ("2026-12-04", 1),
+        ("2026-12-07", 1),
+    ])
+    c.commit()
+    yield c
+    c.close()
+
+
+class FakeClock:
+    """每次调用前进一秒，保证决策时间严格早于执行行情时间。"""
+
+    def __init__(self, start: datetime = NOW, step: int = 1):
+        self.current = start
+        self.step = timedelta(seconds=step)
+        self._lock = threading.Lock()
+
+    def __call__(self) -> datetime:
+        with self._lock:
+            value = self.current
+            self.current = self.current + self.step
+            return value
+
+
+class FakeClient:
+    def __init__(self, output=None, error: Exception | None = None,
+                 model: str = "fake-model"):
+        self.output = output
+        self.error = error
+        self.model = model
+        self.temperature = 0.3
+        self.calls = []
+
+    def chat_json(self, system, user, retries=1):
+        self.calls.append((system, user))
+        if self.error is not None:
+            raise self.error
+        return self.output
+
+
+class QuoteFeed:
+    def __init__(self, quotes: dict[str, dict | None]):
+        self.quotes = quotes
+        self.calls: list[str] = []
+        self._lock = threading.Lock()
+
+    def __call__(self, code: str):
+        with self._lock:
+            self.calls.append(code)
+        return self.quotes.get(code)
+
+
+def quote(latest=10.2, preclose=10.0, high=10.5, low=9.9, open_=10.1):
+    return {"latest": latest, "open": open_, "preclose": preclose,
+            "high": high, "low": low, "upper_limit": None, "lower_limit": None}
+
+
+def seed_screen(conn, codes=("sh.600000",), run_date="2026-11-27"):
+    candidates = [{
+        "code": code, "name": "测试", "industry": "银行", "score": 1.0,
+        "industry_rs": 0.0,
+        "indicators": {"close": 10.0, "last_date": run_date, "ret_5d": 0.01},
+    } for code in codes]
+    conn.execute(
+        "INSERT INTO screen_runs(run_date,rule_version,market_env,candidates,created_at) "
+        "VALUES (?,?,?,?,datetime('now'))",
+        (run_date, "v1", json.dumps({"regime": "neutral"}),
+         json.dumps(candidates, ensure_ascii=False)))
+    conn.commit()
+
+
+def seed_wake(conn, scheduled_at=NOW, status="pending", source="wakeup",
+              reason="计划") -> int:
+    cur = conn.execute(
+        "INSERT INTO ai_wakeups(scheduled_at,status,source,reason,last_error,"
+        "created_at,completed_at) VALUES (?,?,?,?,'', '2026-11-30 09:00:00', '')",
+        (scheduled_at.isoformat() if isinstance(scheduled_at, datetime) else scheduled_at,
+         status, source, reason))
+    conn.commit()
+    return cur.lastrowid
+
+
+def wake_row(conn, wakeup_id):
+    return conn.execute("SELECT * FROM ai_wakeups WHERE id=?",
+                        (wakeup_id,)).fetchone()
+
+
+def seed_holding(conn, code="sh.600000", shares=1000, buy_date="2026-11-27",
+                 price=10.0):
+    record_buy(conn, code, buy_date, shares, price, trade_costs(shares * price, "buy"))
+    conn.commit()
+
+
+def run_result(conn, wakeup_id, cfg, client, monkeypatch, clock=None,
+               quotes=None):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    if clock is not None:
+        monkeypatch.setattr(wakeup_mod, "_now", clock)
+    if quotes is not None:
+        monkeypatch.setattr(wakeup_mod, "fetch_realtime", quotes)
+    return wakeup_mod.run_wakeup(conn, cfg, wakeup_id, client)
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    c = Settings()
+    c.data_dir = tmp_path
+    c.reports_dir = tmp_path / "reports"
+    c.logs_dir = tmp_path / "logs"
+    c.max_position_weight = 0.2
+    return c
+
+
+# ---------------------------------------------------------------- schedule parsing
+
+def _parse(raw, now=NOW):
+    from backend.ai_analysis.wakeup import parse_next_review
+    return parse_next_review(raw, now)
+
+
+def test_ai_can_schedule_fifty_minutes():
+    scheduled, fallback = _parse({"next_review": {"after_minutes": 50}})
+    assert scheduled == NOW + timedelta(minutes=50)
+    assert fallback is False
+
+
+def test_explicit_tomorrow_1400_is_supported():
+    scheduled, fallback = _parse(
+        {"next_review": {"next_review_at": "2026-12-01T14:00:00+08:00"}})
+    assert scheduled == datetime(2026, 12, 1, 14, 0, tzinfo=SH)
+    assert fallback is False
+
+
+def test_naive_explicit_time_is_beijing_time():
+    scheduled, fallback = _parse(
+        {"next_review": {"next_review_at": "2026-12-01T14:00:00"}})
+    assert scheduled == datetime(2026, 12, 1, 14, 0, tzinfo=SH)
+    assert fallback is False
+
+
+@pytest.mark.parametrize(("minutes", "valid"), [
+    (15, True), (14, False), (50, True), (7 * 24 * 60, True),
+    (7 * 24 * 60 + 1, False),
+])
+def test_after_minutes_range_boundaries(minutes, valid):
+    scheduled, fallback = _parse({"next_review": {"after_minutes": minutes}})
+    if valid:
+        assert scheduled == NOW + timedelta(minutes=minutes)
+        assert fallback is False
+    else:
+        assert scheduled == NOW + timedelta(minutes=60)
+        assert fallback is True
+
+
+@pytest.mark.parametrize(("offset", "valid"), [
+    (timedelta(minutes=15), True),
+    (timedelta(minutes=14, seconds=59), False),
+    (timedelta(days=7), True),
+    (timedelta(days=7, seconds=1), False),
+])
+def test_explicit_time_range_boundaries(offset, valid):
+    target = NOW + offset
+    scheduled, fallback = _parse(
+        {"next_review": {"next_review_at": target.isoformat()}})
+    if valid:
+        assert scheduled == target
+        assert fallback is False
+    else:
+        assert scheduled == NOW + timedelta(minutes=60)
+        assert fallback is True
+
+
+@pytest.mark.parametrize("raw", [
+    {},
+    {"next_review": None},
+    {"next_review": {}},
+    {"next_review": "2026-12-01T14:00:00+08:00"},
+    {"next_review": {"after_minutes": "abc"}},
+    {"next_review": {"after_minutes": True}},
+    {"next_review": {"after_minutes": 0}},
+    {"next_review": {"next_review_at": "not-a-time"}},
+    {"next_review": {"next_review_at": "2026-12-01"}},
+])
+def test_invalid_or_missing_schedule_uses_sixty_minute_fallback(raw):
+    scheduled, fallback = _parse(raw)
+    assert scheduled == NOW + timedelta(minutes=60)
+    assert fallback is True
+
+
+# ---------------------------------------------------------------- schedule storage
+
+def test_schedule_wakeup_inserts_pending_row(conn):
+    from backend.ai_analysis.wakeup import schedule_wakeup
+    target = datetime(2026, 12, 1, 14, 0, tzinfo=SH)
+    wid = schedule_wakeup(conn, target, "daily_review", "复盘后")
+    row = wake_row(conn, wid)
+    assert row["status"] == "pending"
+    assert row["source"] == "daily_review"
+    assert row["reason"] == "复盘后"
+    assert datetime.fromisoformat(row["scheduled_at"]) == target
+
+
+def test_schedule_on_non_trading_day_defers_to_next_open(conn):
+    from backend.ai_analysis.wakeup import schedule_wakeup
+    # 2026-11-29 是周日，下一交易日 2026-11-30 09:35。
+    target = datetime(2026, 11, 29, 14, 0, tzinfo=SH)
+    wid = schedule_wakeup(conn, target, "daily_review", "周末计划")
+    scheduled = datetime.fromisoformat(wake_row(conn, wid)["scheduled_at"])
+    assert scheduled == datetime(2026, 11, 30, 9, 35, tzinfo=SH)
+
+
+def test_schedule_on_trading_day_keeps_requested_time(conn):
+    from backend.ai_analysis.wakeup import schedule_wakeup
+    target = datetime(2026, 12, 1, 14, 0, tzinfo=SH)
+    wid = schedule_wakeup(conn, target, "wakeup", "计划")
+    assert datetime.fromisoformat(wake_row(conn, wid)["scheduled_at"]) == target
+
+
+def test_due_wakeups_includes_pending_due_and_stale_running(conn):
+    from backend.ai_analysis.wakeup import due_wakeups
+    past = NOW - timedelta(minutes=5)
+    future = NOW + timedelta(minutes=5)
+    due = seed_wake(conn, past, reason="到期")
+    seed_wake(conn, future, reason="未到期")
+    stale = seed_wake(conn, past - timedelta(minutes=1), status="running")
+    active = seed_wake(conn, past - timedelta(minutes=2), status="running")
+    conn.execute(
+        "INSERT INTO job_runs(job_name,biz_date,started_at,status,owner,lease_until) "
+        "VALUES (?, '2026-11-30','now','running','old',?)",
+        (f"ai-wakeup:{stale}", (NOW - timedelta(seconds=1)).isoformat()))
+    conn.execute(
+        "INSERT INTO job_runs(job_name,biz_date,started_at,status,owner,lease_until) "
+        "VALUES (?, '2026-11-30','now','running','other',?)",
+        (f"ai-wakeup:{active}", (NOW + timedelta(minutes=10)).isoformat()))
+    seed_wake(conn, "not-a-timestamp", reason="坏时间")
+    conn.commit()
+
+    ids = [r["id"] for r in due_wakeups(conn, NOW)]
+
+    assert ids == [stale, due]
+    assert active not in ids
+
+
+def test_due_wakeups_limit_and_running_without_lease_is_stale(conn):
+    from backend.ai_analysis.wakeup import due_wakeups
+    first = seed_wake(conn, NOW - timedelta(minutes=3), status="running")
+    second = seed_wake(conn, NOW - timedelta(minutes=2))
+    assert [r["id"] for r in due_wakeups(conn, NOW, limit=1)] == [first]
+    assert [r["id"] for r in due_wakeups(conn, NOW, limit=10)] == [first, second]
+
+
+# ---------------------------------------------------------------- action validation
+
+def test_actions_allow_candidate_buy_and_reject_unknown_code():
+    from backend.ai_analysis.wakeup import normalize_actions
+    actions = normalize_actions(
+        {"actions": [{"code": "sh.600000", "action": "buy", "weight": 0.1},
+                     {"code": "sz.999999", "action": "buy", "weight": 0.1}]},
+        {"sh.600000"}, set())
+    assert [a["code"] for a in actions] == ["sh.600000"]
+    assert actions[0]["action"] == "buy"
+    assert actions[0]["weight"] == pytest.approx(0.1)
+
+
+def test_actions_sell_and_reduce_require_held_codes():
+    from backend.ai_analysis.wakeup import normalize_actions
+    actions = normalize_actions(
+        {"actions": [
+            {"code": "sh.600000", "action": "sell", "reason": "止盈"},
+            {"code": "sh.600001", "action": "reduce", "reason": "减仓"},
+            {"code": "sh.600002", "action": "sell"},
+        ]},
+        {"sh.600002"}, {"sh.600000", "sh.600001"})
+    assert [(a["code"], a["action"]) for a in actions] == [
+        ("sh.600000", "sell"), ("sh.600001", "reduce")]
+
+
+def test_actions_hold_records_but_buy_must_be_candidate():
+    from backend.ai_analysis.wakeup import normalize_actions
+    actions = normalize_actions(
+        {"actions": [
+            {"code": "sh.600000", "action": "hold", "reason": "继续持有"},
+            {"code": "sh.600001", "action": "hold", "reason": "观察候选"},
+            {"code": "sh.600001", "action": "buy", "weight": 0.1},
+        ]},
+        {"sh.600001"}, {"sh.600000"})
+    assert [(a["code"], a["action"]) for a in actions] == [
+        ("sh.600000", "hold"), ("sh.600001", "hold"), ("sh.600001", "buy")]
+
+
+def test_actions_reject_malformed_forms():
+    from backend.ai_analysis.wakeup import normalize_actions
+    actions = normalize_actions(
+        {"actions": [
+            "not-a-dict",
+            {"action": "buy", "weight": 0.1},
+            {"code": "sh.600000", "action": "buy"},
+            {"code": "sh.600000", "action": "buy", "weight": "bad"},
+            {"code": "sh.600000", "action": "buy", "weight": 0},
+            {"code": "sh.600000", "action": "short", "weight": 0.1},
+        ]},
+        {"sh.600000"}, set())
+    assert actions == []
+    assert normalize_actions({"actions": "bad"}, {"sh.600000"}, set()) == []
+    assert normalize_actions({}, {"sh.600000"}, set()) == []
+
+
+def test_actions_dedupe_same_code_and_direction():
+    from backend.ai_analysis.wakeup import normalize_actions
+    actions = normalize_actions(
+        {"actions": [
+            {"code": "sh.600000", "action": "buy", "weight": 0.1},
+            {"code": "sh.600000", "action": "buy", "weight": 0.15},
+            {"code": "sh.600001", "action": "sell"},
+            {"code": "sh.600001", "action": "reduce"},
+        ]},
+        {"sh.600000"}, {"sh.600001"})
+    assert [(a["code"], a["action"]) for a in actions] == [
+        ("sh.600000", "buy"), ("sh.600001", "sell")]
+
+
+# ---------------------------------------------------------------- wake execution
+
+def _next_review(minutes=50):
+    return {"after_minutes": minutes}
+
+
+def test_buy_candidate_executes_at_real_quote_after_decision(
+        conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    quotes = QuoteFeed({"sh.600000": quote()})
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1, "reason": "突破"}
+    ], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=quotes)
+
+    assert result["status"] == "ok", result
+    assert result["fallback"] is False
+    run = conn.execute("SELECT * FROM ai_review_runs").fetchone()
+    assert run["status"] == "ok"
+    assert run["wakeup_id"] == watcher
+    assert len(run["input_sha256"]) == 64
+    assert len(run["output_sha256"]) == 64
+    assert sha256_json(json.loads(run["input_json"])) == run["input_sha256"]
+    assert run["output_sha256"] == sha256_json(json.loads(run["raw_output"]))
+    assert wake_row(conn, watcher)["status"] == "completed"
+    assert wake_row(conn, watcher)["completed_at"]
+    assert conn.execute("SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 1
+
+    order = conn.execute("SELECT * FROM orders").fetchone()
+    assert order["side"] == "buy" and order["code"] == "sh.600000"
+    assert order["status"] == "filled"
+    decision_at = datetime.fromisoformat(order["decision_at"])
+    assert decision_at.tzinfo is not None
+    trade = conn.execute("SELECT * FROM trades").fetchone()
+    assert trade["price_source"] == "realtime_snapshot"
+    trade_at = datetime.fromisoformat(trade["trade_at"])
+    assert trade_at > decision_at
+    assert trade_at.astimezone(SH).date().isoformat() == "2026-11-30"
+
+    wakeups = conn.execute("SELECT * FROM ai_wakeups ORDER BY id").fetchall()
+    assert len(wakeups) == 2
+    planned = wakeups[1]
+    assert planned["source"] == "wakeup" and planned["status"] == "pending"
+    assert datetime.fromisoformat(planned["scheduled_at"]) == \
+        decision_at + timedelta(minutes=50)
+
+
+def test_input_payload_is_real_and_hashes_canonical(conn, cfg, monkeypatch):
+    seed_screen(conn, ("sh.600000", "sh.600001"))
+    seed_holding(conn, "sh.600001")
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    quotes = QuoteFeed({"sh.600000": quote(latest=11.0),
+                        "sh.600001": quote(latest=9.0)})
+    client = FakeClient({"actions": [], "next_review": _next_review()})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=quotes)
+    assert result["status"] == "ok"
+    run = conn.execute("SELECT * FROM ai_review_runs").fetchone()
+    payload = json.loads(run["input_json"])
+    assert payload["account"]["cash"] == pytest.approx(100000 - 10005.1)
+    assert payload["positions"][0]["code"] == "sh.600001"
+    assert payload["quotes"]["sh.600000"]["latest"] == 11.0
+    assert payload["quotes"]["sh.600001"]["latest"] == 9.0
+    for entry in payload["quotes"].values():
+        assert datetime.fromisoformat(entry["captured_at"]).tzinfo is not None
+    assert payload["provenance"]["model"] == "fake-model"
+    assert payload["provenance"]["prompt_version"]
+    assert set(payload["allowed_codes"]["candidates"]) == {"sh.600000", "sh.600001"}
+    assert set(payload["allowed_codes"]["held"]) == {"sh.600001"}
+    assert canonical_json(payload) == run["input_json"]
+
+
+def test_input_uses_latest_screen_on_or_before_today(conn, cfg, monkeypatch):
+    seed_screen(conn, ("sh.600000",), run_date="2026-11-27")
+    seed_screen(conn, ("sh.600001",), run_date="2026-12-01")  # 未来候选不得使用
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({"sh.600000": quote()}))
+    assert result["status"] == "ok"
+    payload = json.loads(
+        conn.execute("SELECT input_json FROM ai_review_runs").fetchone()[0])
+    assert payload["allowed_codes"]["candidates"] == ["sh.600000"]
+    assert [c["code"] for c in payload["candidates"]] == ["sh.600000"]
+
+
+def test_hold_only_writes_position_projection_and_no_orders(
+        conn, cfg, monkeypatch):
+    seed_screen(conn)
+    seed_holding(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "hold", "reason": "趋势未坏"}
+    ], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({"sh.600000": quote()}))
+
+    assert result["status"] == "ok"
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 0
+    decision = conn.execute("SELECT * FROM position_decisions").fetchone()
+    assert decision["code"] == "sh.600000"
+    assert decision["action"] == "hold"
+    assert decision["reason"] == "趋势未坏"
+
+
+def test_sell_held_uses_plan_sell_and_fills_same_day(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    seed_holding(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "sell", "reason": "止盈"}
+    ], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(),
+                        quotes=QuoteFeed({"sh.600000": quote(latest=10.8)}))
+
+    assert result["status"] == "ok"
+    order = conn.execute("SELECT * FROM orders").fetchone()
+    assert order["side"] == "sell" and order["status"] == "filled"
+    assert order["planned_shares"] == 1000
+    assert conn.execute("SELECT COUNT(*) n FROM position_lots").fetchone()["n"] == 0
+    trade = conn.execute("SELECT * FROM trades").fetchone()
+    assert trade["side"] == "sell"
+    assert datetime.fromisoformat(trade["trade_at"]) > \
+        datetime.fromisoformat(order["decision_at"])
+    decision = conn.execute("SELECT * FROM position_decisions").fetchone()
+    assert decision["action"] == "sell"
+
+
+def test_reduce_held_sells_half(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    seed_holding(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "reduce", "reason": "降低仓位"}
+    ], "next_review": _next_review(50)})
+    run_result(conn, watcher, cfg, client, monkeypatch,
+               clock=FakeClock(), quotes=QuoteFeed({"sh.600000": quote()}))
+    order = conn.execute("SELECT * FROM orders").fetchone()
+    assert order["side"] == "sell" and order["planned_shares"] == 500
+    assert conn.execute("SELECT SUM(shares) n FROM position_lots").fetchone()["n"] == 500
+
+
+def test_unknown_code_and_overweight_are_rejected(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sz.999999", "action": "buy", "weight": 0.1},
+        {"code": "sh.600000", "action": "buy", "weight": 0.5},
+    ], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({"sh.600000": quote()}))
+    assert result["status"] == "ok"
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+    rejected = "；".join(result["rejected"])
+    assert "sz.999999" in rejected
+    assert "sh.600000" in rejected
+    assert "上限" in rejected
+    run = conn.execute("SELECT * FROM ai_review_runs").fetchone()
+    assert run["status"] == "ok"
+    assert "上限" in run["error"]
+
+
+def test_duplicate_directions_produce_one_order(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1},
+        {"code": "sh.600000", "action": "buy", "weight": 0.1},
+    ], "next_review": _next_review(50)})
+    run_result(conn, watcher, cfg, client, monkeypatch,
+               clock=FakeClock(), quotes=QuoteFeed({"sh.600000": quote()}))
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 1
+    assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 1
+
+
+def test_ai_failure_writes_failed_run_and_retries_in_thirty(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    clock = FakeClock()
+    result = run_result(conn, watcher, cfg, FakeClient(error=AIError("接口断开")),
+                        monkeypatch, clock=clock, quotes=QuoteFeed({}))
+
+    assert result["status"] == "failed"
+    assert "接口断开" in result["error"]
+    run = conn.execute("SELECT * FROM ai_review_runs").fetchone()
+    assert run["status"] == "failed"
+    assert "接口断开" in run["error"]
+    assert run["next_review_at"] == ""
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) n FROM ai_wakeups").fetchone()["n"] == 1
+    retry = wake_row(conn, watcher)
+    assert retry["status"] == "pending"
+    assert "接口断开" in retry["last_error"]
+    scheduled = datetime.fromisoformat(retry["scheduled_at"])
+    attempted = datetime.fromisoformat(run["run_at"])
+    assert scheduled - attempted == timedelta(minutes=30)
+
+
+def test_no_ai_client_fails_without_orders(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    result = run_result(conn, watcher, cfg, None, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({}))
+    assert result["status"] == "failed"
+    assert "AI 未配置" in result["error"] or "AI未配置" in result["error"]
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 1
+    assert wake_row(conn, watcher)["status"] == "pending"
+
+
+def test_quote_failure_fails_run_without_orders(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1}
+    ], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(),
+                        quotes=QuoteFeed({"sh.600000": None}))
+    assert result["status"] == "failed"
+    assert "行情" in result["error"]
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 0
+    run = conn.execute("SELECT * FROM ai_review_runs").fetchone()
+    assert run["status"] == "failed"
+    retry = wake_row(conn, watcher)
+    assert retry["status"] == "pending"
+    assert datetime.fromisoformat(retry["scheduled_at"]) - \
+        datetime.fromisoformat(run["run_at"]) == timedelta(minutes=30)
+
+
+def test_invalid_output_marks_failed_run(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"next_review": _next_review(50)})  # 缺少 actions
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({}))
+    assert result["status"] == "failed"
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+
+
+def test_missing_next_review_uses_fallback_and_marks_run(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "hold", "reason": "继续"}]})
+    seed_holding(conn)
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({"sh.600000": quote()}))
+    assert result["status"] == "ok"
+    assert result["fallback"] is True
+    run = conn.execute("SELECT * FROM ai_review_runs").fetchone()
+    payload = json.loads(run["input_json"])
+    assert payload["provenance"]["next_review_fallback"] is True
+    planned = conn.execute(
+        "SELECT * FROM ai_wakeups WHERE status='pending'").fetchone()
+    decision_at = datetime.fromisoformat(run["run_at"])
+    assert datetime.fromisoformat(planned["scheduled_at"]) == \
+        decision_at + timedelta(minutes=60)
+    assert planned["source"] == "fallback"
+
+
+def test_scheduler_style_due_run_executes_once(conn, cfg, monkeypatch):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1}],
+        "next_review": _next_review(50)})
+    monkeypatch.setattr(wakeup_mod, "_now", FakeClock())
+    monkeypatch.setattr(wakeup_mod, "fetch_realtime",
+                        QuoteFeed({"sh.600000": quote()}))
+    first = wakeup_mod.run_wakeup(conn, cfg, watcher, client)
+    second = wakeup_mod.run_wakeup(conn, cfg, watcher, client)
+    assert first["status"] == "ok"
+    assert second["status"] == "skipped"
+    assert conn.execute("SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 1
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 1
+
+
+def test_active_foreign_lease_prevents_execution(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    assert acquire_job(conn, f"ai-wakeup:{watcher}", "2026-11-30", "other")
+    client = FakeClient({"actions": [], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({}))
+    assert result["status"] == "skipped"
+    assert client.calls == []
+    assert conn.execute("SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 0
+    assert wake_row(conn, watcher)["status"] == "pending"
+
+
+def test_stale_running_wake_can_execute_after_lease_expiry(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=10), status="running")
+    conn.execute(
+        "INSERT INTO job_runs(job_name,biz_date,started_at,status,owner,lease_until) "
+        "VALUES (?, '2026-11-30','now','running','dead',?)",
+        (f"ai-wakeup:{watcher}",
+         (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()))
+    conn.commit()
+    client = FakeClient({"actions": [], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({}))
+    assert result["status"] == "ok"
+    assert conn.execute("SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 1
+    assert wake_row(conn, watcher)["status"] == "completed"
+
+
+def test_non_trading_day_wake_is_deferred_not_consumed(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    sunday = datetime(2026, 11, 29, 14, 0, tzinfo=SH)
+    watcher = seed_wake(conn, sunday)
+    client = FakeClient({"actions": [], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(sunday), quotes=QuoteFeed({}))
+    assert result["status"] == "deferred"
+    assert client.calls == []
+    row = wake_row(conn, watcher)
+    assert row["status"] == "pending"
+    assert datetime.fromisoformat(row["scheduled_at"]) == \
+        datetime(2026, 11, 30, 9, 35, tzinfo=SH)
+    assert conn.execute("SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 0
+
+
+def test_run_due_wakeups_uses_configured_client(conn, cfg, monkeypatch, tmp_path):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    db = tmp_path / "nine-quarter.db"
+    setup = connect(db)
+    setup.executescript(SCHEMA)
+    ensure_account(setup, 100000)
+    setup.executemany("INSERT INTO trade_calendar(date,is_trading_day) VALUES (?,?)",
+                      [("2026-11-30", 1)])
+    setup.commit()
+    watcher = seed_wake(setup, NOW - timedelta(minutes=1))
+    setup.close()
+    cfg.data_dir = tmp_path
+
+    client = FakeClient({"actions": [], "next_review": _next_review(50)})
+    monkeypatch.setattr(wakeup_mod, "make_client", lambda cfg: client)
+    monkeypatch.setattr(wakeup_mod, "_now", FakeClock())
+    monkeypatch.setattr(wakeup_mod, "fetch_realtime", QuoteFeed({}))
+
+    results = wakeup_mod.run_due_wakeups(cfg)
+
+    assert [r["status"] for r in results] == ["ok"]
+    check = connect(db)
+    try:
+        assert check.execute("SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 1
+    finally:
+        check.close()
+
+
+# ---------------------------------------------------------------- daily review scheduling
+
+_REVIEW = {
+    "summary": "昨日表现平稳",
+    "correct_judgments": [],
+    "mistakes": [],
+    "uncertain": [],
+    "improvements": [],
+    "position_advice": [],
+}
+
+
+def _review_conn():
+    c = sqlite3.connect(":memory:")
+    c.row_factory = sqlite3.Row
+    c.executescript(SCHEMA)
+    ensure_account(c, 100000)
+    c.execute("INSERT INTO daily_decisions(run_date,ai_status,created_at) "
+              "VALUES ('2026-11-27','ok','now')")
+    return c
+
+
+def test_successful_review_schedules_first_wake(conn, tmp_path):
+    c = _review_conn()
+    try:
+        output = dict(_REVIEW, next_review={"after_minutes": 50})
+        client = FakeClient(output)
+        now = datetime(2026, 11, 30, 18, 0, tzinfo=SH)
+        result = run_review(c, client, "2026-11-30", "2026-11-27", tmp_path,
+                            now=now)
+        assert result["ai_status"] == "ok"
+        assert result["wakeup_fallback"] is False
+        row = c.execute("SELECT * FROM ai_wakeups").fetchone()
+        assert row["source"] == "daily_review"
+        assert datetime.fromisoformat(row["scheduled_at"]) == \
+            now + timedelta(minutes=50)
+    finally:
+        c.close()
+
+
+def test_review_without_schedule_uses_fallback_marked(tmp_path):
+    c = _review_conn()
+    try:
+        client = FakeClient(dict(_REVIEW))
+        now = datetime(2026, 11, 30, 18, 0, tzinfo=SH)
+        result = run_review(c, client, "2026-11-30", "2026-11-27", tmp_path,
+                            now=now)
+        assert result["wakeup_fallback"] is True
+        assert "兜底" in result["next_wakeup_reason"]
+        row = c.execute("SELECT * FROM ai_wakeups").fetchone()
+        assert datetime.fromisoformat(row["scheduled_at"]) == \
+            now + timedelta(minutes=60)
+    finally:
+        c.close()
+
+
+def test_failed_review_creates_no_wake(tmp_path):
+    c = _review_conn()
+    try:
+        result = run_review(c, FakeClient(error=AIError("断开")),
+                            "2026-11-30", "2026-11-27", tmp_path,
+                            now=datetime(2026, 11, 30, 18, 0, tzinfo=SH))
+        assert result["ai_status"] == "failed"
+        assert c.execute("SELECT COUNT(*) n FROM ai_wakeups").fetchone()["n"] == 0
+    finally:
+        c.close()
+
+
+def test_unconfigured_review_creates_no_wake(tmp_path):
+    c = _review_conn()
+    try:
+        client = FakeClient(dict(_REVIEW, next_review={"after_minutes": 50}),
+                            model="")
+        result = run_review(c, client, "2026-11-30", "2026-11-27", tmp_path,
+                            now=datetime(2026, 11, 30, 18, 0, tzinfo=SH))
+        assert result["ai_status"] == "ok"
+        assert result["next_wakeup_at"] is None
+        assert c.execute("SELECT COUNT(*) n FROM ai_wakeups").fetchone()["n"] == 0
+    finally:
+        c.close()
+
+
+def test_review_keeps_existing_validation_with_optional_schedule(tmp_path):
+    c = _review_conn()
+    try:
+        output = dict(_REVIEW, next_review={"after_minutes": 1})
+        result = run_review(c, FakeClient(output), "2026-11-30", "2026-11-27",
+                            tmp_path, now=datetime(2026, 11, 30, 18, 0, tzinfo=SH))
+        assert result["ai_status"] == "ok"
+        assert result["wakeup_fallback"] is True
+    finally:
+        c.close()
+
+
+def test_review_weekend_target_defers_to_next_open(tmp_path):
+    c = _review_conn()
+    try:
+        c.executemany("INSERT INTO trade_calendar(date,is_trading_day) VALUES (?,?)",
+                      [("2026-11-28", 0), ("2026-11-29", 0), ("2026-11-30", 1)])
+        c.commit()
+        output = dict(_REVIEW, next_review={
+            "next_review_at": "2026-11-28T14:50:00+08:00"})
+        result = run_review(c, FakeClient(output), "2026-11-27", "2026-11-26",
+                            tmp_path,
+                            now=datetime(2026, 11, 28, 14, 0, tzinfo=SH))
+        assert result["ai_status"] == "ok"
+        assert result["wakeup_fallback"] is False
+        row = c.execute("SELECT * FROM ai_wakeups").fetchone()
+        assert datetime.fromisoformat(row["scheduled_at"]) == \
+            datetime(2026, 11, 30, 9, 35, tzinfo=SH)
+        assert datetime.fromisoformat(result["next_wakeup_at"]) == \
+            datetime(2026, 11, 30, 9, 35, tzinfo=SH)
+    finally:
+        c.close()
+
+
+def test_review_rerun_does_not_duplicate_wake(tmp_path):
+    c = _review_conn()
+    try:
+        client = FakeClient(dict(_REVIEW, next_review={"after_minutes": 50}))
+        now = datetime(2026, 11, 30, 18, 0, tzinfo=SH)
+        run_review(c, client, "2026-11-30", "2026-11-27", tmp_path, now=now)
+        run_review(c, client, "2026-11-30", "2026-11-27", tmp_path, now=now)
+        assert c.execute("SELECT COUNT(*) n FROM ai_wakeups").fetchone()["n"] == 1
+    finally:
+        c.close()
+
+
+# ---------------------------------------------------------------- two connections
+
+def _file_db(path):
+    c = connect(path)
+    c.executescript(SCHEMA)
+    ensure_account(c, 100000)
+    c.execute("INSERT INTO stocks(code,code_num,name,industry,type,status,updated_at) "
+              "VALUES ('sh.600000','600000','浦发','银行','1','1','now')")
+    c.executemany("INSERT INTO trade_calendar(date,is_trading_day) VALUES (?,?)",
+                  [("2026-11-30", 1), ("2026-12-01", 1)])
+    c.commit()
+    return c
+
+
+def test_two_connections_execute_one_wake_once(tmp_path, cfg, monkeypatch):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    db = tmp_path / "nine-quarter.db"
+    setup = _file_db(db)
+    seed_screen(setup)
+    watcher = seed_wake(setup, NOW - timedelta(minutes=1))
+    setup.close()
+    cfg.data_dir = tmp_path
+    monkeypatch.setattr(wakeup_mod, "_now", FakeClock())
+    monkeypatch.setattr(wakeup_mod, "fetch_realtime",
+                        QuoteFeed({"sh.600000": quote()}))
+    output = {"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1}],
+        "next_review": _next_review(50)}
+    barrier = threading.Barrier(2)
+
+    def execute():
+        c = connect(db)
+        try:
+            barrier.wait(timeout=5)
+            return wakeup_mod.run_wakeup(c, cfg, watcher, FakeClient(output))
+        finally:
+            c.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: execute(), range(2)))
+
+    statuses = sorted(r["status"] for r in results)
+    assert statuses == ["ok", "skipped"]
+    check = connect(db)
+    try:
+        assert check.execute(
+            "SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 1
+        assert check.execute(
+            "SELECT COUNT(*) n FROM trades").fetchone()["n"] == 1
+        per_side = check.execute(
+            "SELECT code,side,COUNT(*) n FROM orders GROUP BY code,side").fetchall()
+        assert [(r["code"], r["side"], r["n"]) for r in per_side] == [
+            ("sh.600000", "buy", 1)]
+        assert check.execute(
+            "SELECT COUNT(*) n FROM ai_wakeups WHERE status='completed'"
+        ).fetchone()["n"] == 1
+        assert check.execute(
+            "SELECT COUNT(*) n FROM ai_wakeups WHERE status='pending'"
+        ).fetchone()["n"] == 1
+    finally:
+        check.close()
+
+
+# ---------------------------------------------------------------- prompts / config / scheduler
+
+def test_wakeup_prompt_requires_actions_schedule_and_lists_codes():
+    from backend.ai_analysis.prompts import WAKEUP_SYSTEM, WAKEUP_PROMPT_VERSION
+    assert WAKEUP_PROMPT_VERSION
+    for token in ("actions", "next_review", "candidate_codes", "held_codes"):
+        assert token in WAKEUP_SYSTEM
+    assert "不得" in WAKEUP_SYSTEM
+
+
+def test_review_prompt_mentions_optional_next_review():
+    from backend.ai_analysis.prompts import REVIEW_SYSTEM
+    assert "next_review" in REVIEW_SYSTEM
+    assert "position_advice" in REVIEW_SYSTEM
+
+
+def test_settings_expose_wakeup_knobs():
+    s = Settings()
+    assert s.wakeup_retry_minutes == 30
+    assert s.wakeup_lease_seconds > 0
+
+
+def test_scheduler_registers_minute_wakeup_job(tmp_path, monkeypatch):
+    from backend import scheduler as scheduler_mod
+    from backend.scheduler import jobs as scheduler_jobs
+    cfg = Settings()
+    cfg.data_dir = tmp_path
+    cfg.reports_dir = tmp_path / "reports"
+    cfg.logs_dir = tmp_path / "logs"
+    monkeypatch.delenv("DB_PATH", raising=False)
+    monkeypatch.setattr(scheduler_jobs, "schedule_startup_catchup", lambda cfg: False)
+    scheduler_mod._scheduler = None
+    try:
+        sched = scheduler_jobs.start_scheduler(cfg)
+        job = sched.get_job("wakeup")
+        assert job is not None
+        assert "minute='*'" in str(job.trigger)
+    finally:
+        scheduler_jobs.shutdown_scheduler()
+
+
+def test_wakeup_safe_isolates_exceptions(tmp_path, monkeypatch):
+    from backend.scheduler import jobs as scheduler_jobs
+    from backend.ai_analysis import wakeup as wakeup_mod
+    cfg = Settings()
+    cfg.data_dir = tmp_path
+    monkeypatch.delenv("DB_PATH", raising=False)
+    monkeypatch.setattr(wakeup_mod, "run_due_wakeups",
+                        lambda cfg: (_ for _ in ()).throw(RuntimeError("boom")))
+    scheduler_jobs._wakeup_safe(cfg)  # 不得抛出

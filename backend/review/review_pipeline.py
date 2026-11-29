@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..ai_analysis.client import AIError
 from ..ai_analysis.prompts import REVIEW_PROMPT_VERSION, REVIEW_SYSTEM
+from ..ai_analysis.wakeup import beijing_now, parse_next_review, schedule_wakeup
 from ..db import transaction
 from ..migrations import SCHEMA_VERSION
 from ..runtime.provenance import record_review_attempt
@@ -137,6 +138,8 @@ def _normalize_review(raw: dict) -> dict:
         "uncertain": _list("uncertain"),
         "improvements": [m for m in _list("improvements") if isinstance(m, dict)],
         "position_advice": advice,
+        "next_review": (raw.get("next_review")
+                        if isinstance(raw.get("next_review"), dict) else None),
     }
 
 
@@ -204,7 +207,8 @@ def _render_md(quant: dict, report: dict, ai_status: str) -> str:
 
 
 def run_review(conn, client, review_date: str, target_date: str,
-               reports_dir: Path, index_code: str = "sh.000300") -> dict:
+               reports_dir: Path, index_code: str = "sh.000300",
+               now=None) -> dict:
     reports_dir = Path(reports_dir)
     reports_dir.mkdir(parents=True, exist_ok=True)
     update_outcomes(conn, review_date, index_code)
@@ -214,6 +218,7 @@ def run_review(conn, client, review_date: str, target_date: str,
     prev = conn.execute("SELECT ai_status FROM reviews WHERE review_date=?",
                         (review_date,)).fetchone()
     already_ok = prev is not None and prev["ai_status"] == "ok"
+    ai_configured = bool(getattr(client, "model", ""))
     ai_status = "ok"
     ai_error = ""
     report: dict = {}
@@ -236,6 +241,9 @@ def run_review(conn, client, review_date: str, target_date: str,
 
     report_md = _render_md(quant, report, ai_status)
     side_effects_status = "done" if ai_status == "ok" else "not_required"
+    next_wakeup_at = None
+    wakeup_fallback = None
+    wakeup_reason = ""
     with transaction(conn):
         conn.execute(
             "INSERT INTO reviews(review_date,target_date,ai_status,quant_json,report_md,ai_raw,created_at) "
@@ -286,9 +294,27 @@ def run_review(conn, client, review_date: str, target_date: str,
                                  plan["planned_shares"], ref_price or 0.0,
                                  plan["reason"], commit=False)
 
+        # 仅当 AI 真实配置且复盘输出通过校验、首次成功时才创建下次唤醒。
+        if ai_status == "ok" and not already_ok and ai_configured:
+            scheduled, wakeup_fallback = parse_next_review(
+                report, now if now is not None else beijing_now())
+            next_wakeup_at = scheduled.isoformat()
+            wakeup_reason = (
+                "复盘未给出有效下次时间，60 分钟兜底" if wakeup_fallback
+                else "AI 复盘成功，安排下次唤醒")
+            wake_id = schedule_wakeup(conn, scheduled, "daily_review",
+                                      wakeup_reason, commit=False)
+            actual = conn.execute(
+                "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
+                (wake_id,)).fetchone()["scheduled_at"]
+            next_wakeup_at = actual
+
     try:
         (reports_dir / f"{review_date}.md").write_text(report_md, encoding="utf-8")
     except OSError as e:
         log.warning("复盘数据库已提交，但 Markdown 文件写入失败 %s: %s", review_date, e)
     return {"ai_status": ai_status, "review_date": review_date,
-            "target_date": target_date, "report_md": report_md}
+            "target_date": target_date, "report_md": report_md,
+            "next_wakeup_at": next_wakeup_at,
+            "wakeup_fallback": wakeup_fallback,
+            "next_wakeup_reason": wakeup_reason}

@@ -62,6 +62,20 @@ class Settings:
     ai_max_tokens: int = field(default_factory=lambda: _i("AI_MAX_TOKENS", 8000))
     ai_proxy: str = field(default_factory=lambda: os.environ.get("AI_PROXY", ""))
 
+    # AI 自主唤醒（盘后复盘或唤醒输出决定下次时点）
+    wakeup_min_after_minutes: int = field(
+        default_factory=lambda: _i("WAKEUP_MIN_AFTER_MINUTES", 15))
+    wakeup_max_after_days: int = field(
+        default_factory=lambda: _i("WAKEUP_MAX_AFTER_DAYS", 7))
+    wakeup_default_minutes: int = field(
+        default_factory=lambda: _i("WAKEUP_DEFAULT_MINUTES", 60))
+    wakeup_retry_minutes: int = field(
+        default_factory=lambda: _i("WAKEUP_RETRY_MINUTES", 30))
+    wakeup_open_time: str = field(
+        default_factory=lambda: os.environ.get("WAKEUP_OPEN_TIME", "09:35"))
+    wakeup_lease_seconds: int = field(
+        default_factory=lambda: _i("WAKEUP_LEASE_SECONDS", 1800))
+
     # 调度（北京时间）
     timezone: str = "Asia/Shanghai"
     morning_time: str = field(default_factory=lambda: os.environ.get("MORNING_TIME", "09:35"))

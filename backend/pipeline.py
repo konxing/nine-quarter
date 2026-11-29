@@ -285,18 +285,23 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
         # 7 复盘昨日决策
         prev = prev_trading_day(conn, target)
         review_status = None
+        review_result: dict = {}
         if prev:
             rv = run_review(conn, client or _NoAIClient(), target, prev, cfg.reports_dir)
             review_status = rv["ai_status"]
+            review_result = rv
 
         # 8 日报
         _write_daily_report(conn, cfg, target, screen, result, ai_status, snap,
-                            fill_events, created_orders, review_status)
+                            fill_events, created_orders, review_status,
+                            review_result)
         finish_job(conn, "daily", target, owner, "success",
                    f"picks={len(result['picks'])} orders={len(created_orders)} ai={ai_status}")
         return {"status": "success", "date": target, "ai_status": ai_status,
                 "picks": len(result["picks"]), "orders": len(created_orders),
                 "fills": len(fill_events), "review": review_status,
+                "next_wakeup": review_result.get("next_wakeup_at"),
+                "wakeup_fallback": review_result.get("wakeup_fallback"),
                 "total_assets": snap["total_assets"]}
     except DataNotReadyError as e:
         _finish_leased_job(conn, "daily", today, owner, "data_not_ready", str(e))
@@ -316,7 +321,7 @@ class _NoAIClient:
 
 
 def _write_daily_report(conn, cfg, target, screen, result, ai_status, snap,
-                        fills, orders, review_status) -> None:
+                        fills, orders, review_status, review_result=None) -> None:
     lines = [f"# nine-quarter 每日报告 {target}", ""]
     lines.append(f"市场环境：{screen['market_env'].get('regime')}；"
                  f"初筛 {screen['stats']['passed']} 只通过，候选 {len(screen['candidates'])} 只")
@@ -335,6 +340,11 @@ def _write_daily_report(conn, cfg, target, screen, result, ai_status, snap,
     lines.append("")
     lines.append(f"## 复盘（{review_status}）")
     lines.append(f"详见复盘文件 reports/{target}.md")
+    next_wakeup = (review_result or {}).get("next_wakeup_at")
+    if next_wakeup:
+        fallback = (review_result or {}).get("wakeup_fallback")
+        suffix = "（60 分钟兜底）" if fallback else ""
+        lines.append(f"下次 AI 唤醒：{next_wakeup}{suffix}")
     (cfg.reports_dir / f"daily-{target}.md").write_text("\n".join(lines) + "\n",
                                                       encoding="utf-8")
 

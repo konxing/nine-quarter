@@ -1,0 +1,842 @@
+"""AI 自主唤醒：解析下次时点、校验动作、按真实行情执行模拟交易并写入不可变复盘。
+
+设计约束：
+- AI 调用与实时行情抓取全部在数据库事务之外完成，事务只做短写。
+- 每个唤醒通过 ``ai-wakeup:<id>`` 跨进程数据库租约保证只执行一次；
+  唤醒状态与租约所有权在最终事务前再次校验。
+- 喂给 AI 的只有真实账户/持仓/成交/候选数据与真实实时行情；拿不到行情就标记
+  不可用，绝不伪造价格。实时行情没有原生日志时间，抓取成功后立即记录
+  Asia/Shanghai 的 aware 时间。
+- 执行行情在决策之后重新抓取，并统一盖章为最后一次抓取完成后的同一
+  aware 时间戳，从而满足 broker 的同日 ``trade_at > decision_at`` 守卫。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import logging
+import math
+import sqlite3
+import uuid
+from zoneinfo import ZoneInfo
+
+from ..config import Settings
+from ..data_sources.akshare_source import fetch_realtime
+from ..data_sources.calendar import is_trading_day, next_trading_day
+from ..db import transaction
+from ..migrations import SCHEMA_VERSION
+from ..runtime.jobs import (
+    JobHeartbeat,
+    LeaseLostError,
+    acquire_job,
+    database_path,
+    ensure_job_owner,
+    finish_job,
+)
+from ..runtime.provenance import canonical_json, sha256_json
+from ..simulation.account import eligible_shares, get_account, get_positions
+from ..simulation.broker import create_order, process_pending_orders
+from ..simulation.planning import plan_buy, plan_sell
+from .client import AIClient, AIError
+from .prompts import WAKEUP_PROMPT_VERSION, WAKEUP_SYSTEM
+
+log = logging.getLogger("nine-quarter.wakeup")
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+MIN_AFTER_MINUTES = 15
+MAX_AFTER_DAYS = 7
+DEFAULT_AFTER_MINUTES = 60
+DEFER_OPEN_TIME = "09:35"
+_ACTIONS = {"buy", "sell", "reduce", "hold"}
+
+
+class _AbortRun(RuntimeError):
+    """最终事务中发现重复/丢失租约，放弃写入（不产生第二条记录）。"""
+
+
+# ---------------------------------------------------------------- time helpers
+
+def beijing_now() -> dt.datetime:
+    return dt.datetime.now(SHANGHAI)
+
+
+def _now() -> dt.datetime:
+    """可被测试替换的当前北京时间（aware）。"""
+    return beijing_now()
+
+
+def _to_shanghai(value: dt.datetime | str) -> dt.datetime:
+    """aware 时间统一到上海；naive 时间按北京时间解释。"""
+    if isinstance(value, str):
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    elif isinstance(value, dt.datetime):
+        parsed = value
+    else:
+        raise ValueError("非法时间类型")
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        parsed = parsed.replace(tzinfo=SHANGHAI)
+    return parsed.astimezone(SHANGHAI)
+
+
+def _parse_time(value: object) -> dt.datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return _to_shanghai(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _iso(value: dt.datetime) -> str:
+    # 保留微秒：同日成交守卫必须能区分“决策后”的毫秒级执行行情。
+    return _to_shanghai(value).isoformat()
+
+
+def _defer_seconds() -> int:
+    hour, minute = DEFER_OPEN_TIME.split(":")
+    return int(hour) * 3600 + int(minute) * 60
+
+
+# ---------------------------------------------------------------- schedule parsing
+
+def parse_next_review(raw: dict, now: dt.datetime, *,
+                      min_after_minutes: int = MIN_AFTER_MINUTES,
+                      max_after_days: int = MAX_AFTER_DAYS,
+                      default_minutes: int = DEFAULT_AFTER_MINUTES
+                      ) -> tuple[dt.datetime, bool]:
+    """解析 AI 的下次复盘时间：合法范围 now+15 分钟 ~ now+7 天。
+
+    返回 ``(scheduled_at, fallback)``；非法/缺失使用 now+60 分钟兜底并标记。
+    ``next_review_at`` 与 ``after_minutes`` 二选一（前者优先）。
+    """
+    now = _to_shanghai(now)
+    fallback_at = now + dt.timedelta(minutes=default_minutes)
+    if not isinstance(raw, dict):
+        return fallback_at, True
+    spec = raw.get("next_review")
+    if not isinstance(spec, dict):
+        return fallback_at, True
+
+    target: dt.datetime | None = None
+    explicit = spec.get("next_review_at")
+    if explicit not in (None, ""):
+        # 必须包含具体时刻；仅日期（YYYY-MM-DD）不算合法未来时点。
+        if isinstance(explicit, str) and "T" not in explicit and " " not in explicit:
+            target = None
+        else:
+            target = _parse_time(explicit)
+    elif spec.get("after_minutes") is not None:
+        minutes = spec.get("after_minutes")
+        if (isinstance(minutes, (int, float)) and not isinstance(minutes, bool)
+                and math.isfinite(float(minutes))):
+            target = now + dt.timedelta(minutes=float(minutes))
+
+    if target is None:
+        return fallback_at, True
+    target = target.astimezone(SHANGHAI)
+    lower = now + dt.timedelta(minutes=min_after_minutes)
+    upper = now + dt.timedelta(days=max_after_days)
+    if target < lower or target > upper:
+        return fallback_at, True
+    return target, False
+
+
+def _defer_to_next_open(conn: sqlite3.Connection, when: dt.datetime,
+                        open_time: str = DEFER_OPEN_TIME) -> dt.datetime:
+    """非交易日目标顺延到下一交易日 09:35；日历未覆盖时不擅自猜测。"""
+    day = when.date().isoformat()
+    try:
+        trading = is_trading_day(conn, day)
+    except ValueError:
+        return when
+    if trading:
+        return when
+    following = next_trading_day(conn, day)
+    if not following:
+        return when
+    hour, minute = open_time.split(":")
+    return dt.datetime.combine(
+        dt.date.fromisoformat(following), dt.time(int(hour), int(minute)),
+        tzinfo=SHANGHAI)
+
+
+def schedule_wakeup(conn: sqlite3.Connection, scheduled_at: dt.datetime | str,
+                    source: str = "", reason: str = "",
+                    commit: bool = True,
+                    open_time: str = DEFER_OPEN_TIME) -> int:
+    """插入一条 pending 唤醒；非交易日自动顺延到下一交易日 09:35。"""
+    when = _defer_to_next_open(conn, _to_shanghai(scheduled_at), open_time)
+    cur = conn.execute(
+        "INSERT INTO ai_wakeups(scheduled_at,status,source,reason,last_error,"
+        "created_at,completed_at) VALUES (?,'pending',?,?,'',datetime('now'),'')",
+        (_iso(when), str(source or ""), str(reason or "")))
+    if commit:
+        conn.commit()
+    return int(cur.lastrowid)
+
+
+def _lease_active(conn: sqlite3.Connection, wakeup_id: int,
+                  now: dt.datetime) -> bool:
+    row = conn.execute(
+        "SELECT status,lease_until FROM job_runs WHERE job_name=? "
+        "ORDER BY started_at DESC, id DESC LIMIT 1",
+        (f"ai-wakeup:{wakeup_id}",)).fetchone()
+    if row is None or row["status"] != "running":
+        return False
+    expires = _parse_time(row["lease_until"])
+    return expires is not None and expires > now
+
+
+def due_wakeups(conn: sqlite3.Connection, now: dt.datetime,
+                limit: int = 10) -> list[sqlite3.Row]:
+    """到期 pending + 租约已过期的 running 唤醒；按计划时间升序。"""
+    now = _to_shanghai(now)
+    due: list[tuple[dt.datetime, int, sqlite3.Row]] = []
+    for row in conn.execute(
+            "SELECT * FROM ai_wakeups WHERE status='pending' ORDER BY id"):
+        scheduled = _parse_time(row["scheduled_at"])
+        if scheduled is not None and scheduled <= now:
+            due.append((scheduled, row["id"], row))
+    for row in conn.execute(
+            "SELECT * FROM ai_wakeups WHERE status='running' ORDER BY id"):
+        if _lease_active(conn, row["id"], now):
+            continue
+        scheduled = _parse_time(row["scheduled_at"])
+        if scheduled is None:
+            scheduled = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+        due.append((scheduled, row["id"], row))
+    due.sort(key=lambda item: (item[0], item[1]))
+    limit = int(limit)
+    if limit <= 0:
+        return []
+    return [item[2] for item in due[:limit]]
+
+
+# ---------------------------------------------------------------- action validation
+
+def _action_direction(action: str) -> str:
+    return "sell" if action in ("sell", "reduce") else action
+
+
+def _normalize_actions_detailed(
+        raw: dict, candidate_codes, held_codes) -> tuple[list[dict], list[str]]:
+    candidates = set(candidate_codes or ())
+    held = set(held_codes or ())
+    if not isinstance(raw, dict) or not isinstance(raw.get("actions"), list):
+        return [], []
+    valid: list[dict] = []
+    rejected: list[str] = []
+    seen: set[tuple[str, str]] = set()
+
+    def reject(code, action, reason):
+        rejected.append(f"{code or '?'} {action or '?'}：{reason}")
+
+    for item in raw["actions"]:
+        if not isinstance(item, dict):
+            reject("", "", "动作格式非法")
+            continue
+        code = item.get("code")
+        action = item.get("action")
+        if not isinstance(code, str) or not code:
+            reject("", action, "缺少代码")
+            continue
+        if action not in _ACTIONS:
+            reject(code, action, "非法动作")
+            continue
+        if action == "buy" and code not in candidates:
+            reject(code, action, "买入代码不在候选白名单")
+            continue
+        if action in ("sell", "reduce") and code not in held:
+            reject(code, action, "卖出/减仓代码不在持仓白名单")
+            continue
+        if action == "hold" and code not in (candidates | held):
+            reject(code, action, "持有代码不在候选或持仓白名单")
+            continue
+        direction = _action_direction(action)
+        if (code, direction) in seen:
+            reject(code, action, "同一代码同一方向重复")
+            continue
+        weight = 0.0
+        if action == "buy":
+            raw_weight = item.get("weight")
+            if (not isinstance(raw_weight, (int, float))
+                    or isinstance(raw_weight, bool)
+                    or not math.isfinite(float(raw_weight))
+                    or float(raw_weight) <= 0 or float(raw_weight) > 1):
+                reject(code, action, "权重非法")
+                continue
+            weight = round(float(raw_weight), 4)
+        seen.add((code, direction))
+        valid.append({
+            "code": code, "action": action, "weight": weight,
+            "reason": str(item.get("reason", "")),
+        })
+    return valid, rejected
+
+
+def normalize_actions(raw, candidate_codes, held_codes) -> list[dict]:
+    """只保留代码白名单内、动作合法、权重合法且同向去重的动作。"""
+    return _normalize_actions_detailed(raw, candidate_codes, held_codes)[0]
+
+
+# ---------------------------------------------------------------- data loading
+
+def make_client(cfg: Settings) -> AIClient | None:
+    if not (cfg.ai_base_url and cfg.ai_api_key and cfg.ai_model):
+        return None
+    return AIClient(cfg.ai_base_url, cfg.ai_api_key, cfg.ai_model,
+                    temperature=cfg.ai_temperature, timeout=cfg.ai_timeout,
+                    max_tokens=cfg.ai_max_tokens, proxy=cfg.ai_proxy or None)
+
+
+def _num(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _normalize_quote(raw) -> dict | None:
+    """结构化真实盘口；缺少关键字段即视为不可用，绝不补齐价格。"""
+    if not isinstance(raw, dict):
+        return None
+    latest = _num(raw.get("latest"))
+    preclose = _num(raw.get("preclose"))
+    if latest is None or preclose is None or latest <= 0 or preclose <= 0:
+        return None
+    high = _num(raw.get("high"))
+    low = _num(raw.get("low"))
+    open_ = _num(raw.get("open"))
+    return {
+        "latest": latest, "open": open_ if open_ is not None else latest,
+        "preclose": preclose,
+        "high": high if high is not None else latest,
+        "low": low if low is not None else latest,
+    }
+
+
+def _load_candidates(conn, today: str | None = None) -> list[dict]:
+    if today:
+        row = conn.execute(
+            "SELECT candidates FROM screen_runs WHERE run_date<=? "
+            "ORDER BY run_date DESC LIMIT 1", (today,)).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT candidates FROM screen_runs ORDER BY run_date DESC LIMIT 1").fetchone()
+    if row is None:
+        return []
+    try:
+        parsed = json.loads(row["candidates"])
+    except (TypeError, ValueError):
+        return []
+    return [c for c in parsed if isinstance(c, dict) and c.get("code")]
+
+
+def _stock_name(conn, code: str) -> str:
+    row = conn.execute("SELECT name FROM stocks WHERE code=?", (code,)).fetchone()
+    return row["name"] if row else ""
+
+
+def _is_st(conn, code: str, today: str) -> bool:
+    row = conn.execute(
+        "SELECT is_st FROM daily_bars WHERE code=? AND date<=? "
+        "ORDER BY date DESC LIMIT 1", (code, today)).fetchone()
+    return bool(row["is_st"]) if row else False
+
+
+def _positions_view(conn, today: str) -> list[dict]:
+    out = []
+    for code, pos in get_positions(conn).items():
+        out.append({
+            "code": code, "name": _stock_name(conn, code),
+            "shares": int(pos["shares"]), "avg_cost": round(pos["avg_cost"], 4),
+            "cost_amount": round(pos["cost_amount"], 2),
+            "sellable_shares": int(eligible_shares(conn, code, today)),
+        })
+    return out
+
+
+def _recent_trades(conn, limit: int = 20) -> list[dict]:
+    rows = conn.execute(
+        "SELECT code,side,trade_date,trade_at,price,shares,amount,price_source "
+        "FROM trades ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def _recent_orders(conn, limit: int = 10) -> list[dict]:
+    rows = conn.execute(
+        "SELECT decision_date,decision_at,code,side,status,planned_shares,"
+        "filled_price,reason FROM orders ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def _capture_quotes(codes: list[str]) -> dict[str, dict]:
+    quotes: dict[str, dict] = {}
+    for code in codes:
+        raw = fetch_realtime(code)
+        captured_at = _iso(_now()) if raw else None
+        normalized = _normalize_quote(raw)
+        if normalized is None:
+            quotes[code] = {"available": False}
+        else:
+            quotes[code] = dict(normalized, captured_at=captured_at,
+                                source="akshare_realtime")
+    return quotes
+
+
+def _estimate_equity(conn, prices: dict[str, float]) -> float:
+    cash = get_account(conn)["cash"]
+    total = cash
+    for code, pos in get_positions(conn).items():
+        price = prices.get(code)
+        total += pos["shares"] * (price if price is not None else pos["avg_cost"])
+    return total
+
+
+def _build_input(conn, cfg: Settings, wakeup_id: int, client,
+                 today: str) -> tuple[dict, list[str], dict[str, dict]]:
+    candidates = _load_candidates(conn, today)
+    candidate_codes = [c["code"] for c in candidates]
+    positions = _positions_view(conn, today)
+    held_codes = [p["code"] for p in positions]
+    quote_codes = sorted(set(candidate_codes) | set(held_codes))
+    quotes = _capture_quotes(quote_codes)
+
+    price_map: dict[str, float] = {}
+    for code, entry in quotes.items():
+        if entry.get("available") is not False and entry.get("latest"):
+            price_map[code] = float(entry["latest"])
+
+    candidate_rows = []
+    for cand in candidates:
+        ind = cand.get("indicators") or {}
+        candidate_rows.append({
+            "code": cand["code"], "name": cand.get("name", ""),
+            "industry": cand.get("industry", ""),
+            "screen_score": cand.get("score"),
+            "close": ind.get("close"), "last_date": ind.get("last_date"),
+            "ret_5d": ind.get("ret_5d"), "ret_20d": ind.get("ret_20d"),
+        })
+    cash = get_account(conn)["cash"]
+    payload = {
+        "as_of": _iso(_now()),
+        "account": {
+            "cash": round(cash, 2),
+            "total_assets_estimate": round(_estimate_equity(conn, price_map), 2),
+            "initial_capital": get_account(conn)["initial_capital"],
+            "realized_pnl": round(get_account(conn)["realized_pnl"], 2),
+        },
+        "positions": positions,
+        "recent_trades": _recent_trades(conn),
+        "recent_orders": _recent_orders(conn),
+        "candidates": candidate_rows,
+        "quotes": quotes,
+        "allowed_codes": {
+            "candidates": candidate_codes,
+            "held": held_codes,
+        },
+        "constraints": {
+            "max_position_weight": cfg.max_position_weight,
+            "min_after_minutes": cfg.wakeup_min_after_minutes,
+            "max_after_days": cfg.wakeup_max_after_days,
+            "default_after_minutes": cfg.wakeup_default_minutes,
+            "sell_requires_t1": True,
+            "prices_are_system_supplied": True,
+        },
+        "provenance": {
+            "wakeup_id": wakeup_id,
+            "prompt_version": WAKEUP_PROMPT_VERSION,
+            "model": getattr(client, "model", ""),
+            "temperature": getattr(client, "temperature", None),
+            "schema_version": SCHEMA_VERSION,
+            "quote_timestamp": "captured_after_successful_fetch_asia_shanghai",
+        },
+    }
+    return payload, candidate_codes, {p["code"]: p for p in positions}
+
+
+# ---------------------------------------------------------------- execution quotes
+
+def _bar_from_quote(conn, code: str, quote: dict | None, today: str) -> dict | None:
+    normalized = _normalize_quote(quote)
+    if normalized is None:
+        return None
+    if normalized["high"] <= normalized["low"]:
+        return None
+    return {
+        "open": normalized["open"], "high": normalized["high"],
+        "low": normalized["low"], "close": normalized["latest"],
+        "preclose": normalized["preclose"], "volume": 1,
+        "trade_status": 1, "is_st": int(_is_st(conn, code, today)),
+    }
+
+
+def _fetch_execution_bars(conn, codes: list[str], decision_at: dt.datetime,
+                          today: str) -> tuple[dict[str, dict], str, list[str]]:
+    """抓取成交行情并统一盖章；任何不足都记录缺失代码（不伪造）。"""
+    missing: list[str] = []
+    bars: dict[str, dict] = {}
+    for code in codes:
+        bar = _bar_from_quote(conn, code, fetch_realtime(code), today)
+        if bar is None:
+            missing.append(code)
+        else:
+            bars[code] = bar
+    quote_at = _now()
+    if quote_at <= decision_at:
+        quote_at = decision_at + dt.timedelta(microseconds=1)
+    stamp = _iso(quote_at)
+    for bar in bars.values():
+        bar["trade_at"] = stamp
+    return bars, stamp, missing
+
+
+# ---------------------------------------------------------------- run persistence
+
+def _finish_leased(conn, job_name, biz_date, owner, status, message=""):
+    try:
+        finish_job(conn, job_name, biz_date, owner, status, message)
+    except LeaseLostError as exc:
+        log.warning("唤醒任务结束时租约已丢失，不覆盖新执行者：%s", exc)
+
+
+def _write_run_row(conn, wakeup_id: int, run_at: str, trigger: str,
+                   payload: dict, raw, status: str, error: str,
+                   next_review_at: str) -> int:
+    input_json = canonical_json(payload)
+    raw_output = raw if isinstance(raw, str) else canonical_json(raw)
+    cur = conn.execute(
+        "INSERT INTO ai_review_runs(wakeup_id,run_at,trigger,input_json,"
+        "input_sha256,raw_output,output_sha256,status,error,next_review_at,"
+        "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+        (wakeup_id, run_at, trigger, input_json, sha256_json(payload),
+         raw_output,
+         hashlib.sha256(raw_output.encode("utf-8")).hexdigest(), status,
+         error[:2000], next_review_at))
+    return int(cur.lastrowid)
+
+
+def _run_exists(conn, wakeup_id: int) -> bool:
+    return conn.execute("SELECT 1 FROM ai_review_runs WHERE wakeup_id=? LIMIT 1",
+                        (wakeup_id,)).fetchone() is not None
+
+
+def _cost_kwargs(cfg: Settings) -> dict:
+    return dict(commission_rate=cfg.commission_rate,
+                min_commission=cfg.min_commission,
+                stamp_tax_rate=cfg.stamp_tax_rate,
+                transfer_fee_rate=cfg.transfer_fee_rate)
+
+
+def _record_failure(conn, cfg: Settings, wakeup_id: int, job_name: str,
+                    biz_date: str, owner: str, payload: dict | None, raw,
+                    error: str) -> dict:
+    """失败：一条 failed run + 同一唤醒 30 分钟后重试，绝不生成订单。"""
+    attempted = _now()
+    attempted_iso = _iso(attempted)
+    retry_at = _defer_to_next_open(
+        conn, attempted + dt.timedelta(minutes=cfg.wakeup_retry_minutes),
+        cfg.wakeup_open_time)
+    try:
+        with transaction(conn):
+            if _run_exists(conn, wakeup_id):
+                raise _AbortRun("该唤醒已有复盘记录")
+            run_id = _write_run_row(
+                conn, wakeup_id, attempted_iso, "wakeup", payload or {},
+                raw if raw is not None else "", "failed", error, "")
+            cur = conn.execute(
+                "UPDATE ai_wakeups SET scheduled_at=?, status='pending', "
+                "last_error=?, completed_at='' WHERE id=? AND status='running'",
+                (_iso(retry_at), error[:1000], wakeup_id))
+            if cur.rowcount != 1:
+                raise _AbortRun("唤醒状态已被其他执行者改变")
+    except _AbortRun:
+        _finish_leased(conn, job_name, biz_date, owner, "skipped", "重复唤醒")
+        return {"status": "skipped", "wakeup_id": wakeup_id,
+                "reason": "duplicate"}
+    _finish_leased(conn, job_name, biz_date, owner, "failed", error[:500])
+    log.warning("AI 唤醒 %s 失败：%s", wakeup_id, error)
+    return {"status": "failed", "wakeup_id": wakeup_id, "run_id": run_id,
+            "error": error, "retry_at": _iso(retry_at), "orders": 0}
+
+
+def _record_projection(conn, wakeup_id: int, today: str, actions: list[dict],
+                       name_map: dict[str, str], price_map: dict[str, float]) -> None:
+    for action in actions:
+        if action["action"] not in ("hold", "reduce", "sell"):
+            continue
+        code = action["code"]
+        conn.execute(
+            "INSERT INTO position_decisions(decision_date,code,name,action,reason,"
+            "ref_price,created_at) VALUES (?,?,?,?,?,?,datetime('now')) "
+            "ON CONFLICT(decision_date,code) DO UPDATE SET action=excluded.action, "
+            "reason=excluded.reason, ref_price=excluded.ref_price",
+            (today, code, name_map.get(code, ""), action["action"],
+             action["reason"], price_map.get(code)))
+
+
+# ---------------------------------------------------------------- wake execution
+
+def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
+               client=None) -> dict:
+    """执行一个到期唤醒：租约 -> 真实输入 -> AI -> 真实执行行情 -> 订单 -> 单事务落库。"""
+    wake = conn.execute("SELECT * FROM ai_wakeups WHERE id=?",
+                        (wakeup_id,)).fetchone()
+    if wake is None:
+        return {"status": "skipped", "wakeup_id": wakeup_id, "reason": "不存在"}
+    if wake["status"] not in ("pending", "running"):
+        return {"status": "skipped", "wakeup_id": wakeup_id, "reason": "已完成"}
+
+    now = _now()
+    if wake["status"] == "pending":
+        scheduled = _parse_time(wake["scheduled_at"])
+        if scheduled is not None and scheduled > now:
+            return {"status": "skipped", "wakeup_id": wakeup_id, "reason": "未到期"}
+
+    today = now.date().isoformat()
+    biz_date = today
+    job_name = f"ai-wakeup:{wakeup_id}"
+    owner = uuid.uuid4().hex
+    if not acquire_job(conn, job_name, biz_date, owner,
+                       lease_seconds=cfg.wakeup_lease_seconds):
+        return {"status": "skipped", "wakeup_id": wakeup_id, "reason": "任务正在运行"}
+    heartbeat = JobHeartbeat(database_path(conn), job_name, biz_date, owner,
+                             lease_seconds=cfg.wakeup_lease_seconds).start()
+    try:
+        fresh = conn.execute("SELECT * FROM ai_wakeups WHERE id=?",
+                             (wakeup_id,)).fetchone()
+        if fresh is None or fresh["status"] not in ("pending", "running"):
+            _finish_leased(conn, job_name, biz_date, owner, "skipped", "重复唤醒")
+            return {"status": "skipped", "wakeup_id": wakeup_id, "reason": "已完成"}
+        try:
+            trading = is_trading_day(conn, today)
+        except ValueError:
+            trading = True
+        if not trading:
+            deferred = _defer_to_next_open(conn, now, cfg.wakeup_open_time)
+            conn.execute(
+                "UPDATE ai_wakeups SET status='pending', scheduled_at=?, "
+                "reason=? WHERE id=?",
+                (_iso(deferred), (fresh["reason"] + "（非交易日顺延）").strip(),
+                 wakeup_id))
+            conn.commit()
+            _finish_leased(conn, job_name, biz_date, owner, "success", "非交易日顺延")
+            return {"status": "deferred", "wakeup_id": wakeup_id,
+                    "scheduled_at": _iso(deferred)}
+        cur = conn.execute(
+            "UPDATE ai_wakeups SET status='running' WHERE id=? "
+            "AND status IN ('pending','running')", (wakeup_id,))
+        if cur.rowcount != 1:
+            conn.rollback()
+            _finish_leased(conn, job_name, biz_date, owner, "skipped", "重复唤醒")
+            return {"status": "skipped", "wakeup_id": wakeup_id, "reason": "重复"}
+        conn.commit()
+
+        if client is None:
+            return _record_failure(conn, cfg, wakeup_id, job_name, biz_date,
+                                   owner, {}, "", "AI 未配置，无法唤醒")
+
+        try:
+            payload, candidate_codes, held_map = _build_input(
+                conn, cfg, wakeup_id, client, today)
+            raw = client.chat_json(
+                WAKEUP_SYSTEM, json.dumps(payload, ensure_ascii=False), retries=1)
+        except (AIError, ValueError, OSError) as exc:
+            return _record_failure(conn, cfg, wakeup_id, job_name, biz_date,
+                                   owner, locals().get("payload"), "",
+                                   f"AI 调用失败：{exc}")
+
+        decision_at = _now()  # AI 响应后立即记录决策时点
+        decision_iso = _iso(decision_at)
+        if not isinstance(raw, dict):
+            return _record_failure(conn, cfg, wakeup_id, job_name, biz_date,
+                                   owner, payload, raw, "唤醒输出非 JSON 对象")
+        if not isinstance(raw.get("actions"), list):
+            return _record_failure(conn, cfg, wakeup_id, job_name, biz_date,
+                                   owner, payload, raw, "唤醒输出缺少 actions 数组")
+
+        actions, rejected = _normalize_actions_detailed(
+            raw, candidate_codes, list(held_map))
+        feasible: list[dict] = []
+        for action in actions:
+            if action["action"] == "buy" and \
+                    action["weight"] > cfg.max_position_weight + 1e-9:
+                rejected.append(
+                    f"{action['code']} buy：权重 {action['weight']} 超过单票上限 "
+                    f"{cfg.max_position_weight}")
+                continue
+            feasible.append(action)
+
+        scheduled_at, fallback = parse_next_review(
+            raw, decision_at,
+            min_after_minutes=cfg.wakeup_min_after_minutes,
+            max_after_days=cfg.wakeup_max_after_days,
+            default_minutes=cfg.wakeup_default_minutes)
+        next_iso = _iso(scheduled_at)
+        payload["provenance"].update({
+            "decision_at": decision_iso,
+            "next_review_fallback": fallback,
+            "rejected_actions": rejected,
+        })
+
+        execution_codes = sorted({
+            a["code"] for a in feasible if a["action"] in ("buy", "sell", "reduce")}
+            | {r["code"] for r in conn.execute(
+                "SELECT DISTINCT code FROM orders WHERE status='pending'")}
+            | set(held_map))
+        bars, quote_at, missing = _fetch_execution_bars(
+            conn, execution_codes, decision_at, today)
+        action_codes = {a["code"] for a in feasible
+                        if a["action"] in ("buy", "sell", "reduce")}
+        missing_actions = sorted(action_codes & set(missing))
+        if missing_actions:
+            return _record_failure(
+                conn, cfg, wakeup_id, job_name, biz_date, owner, payload, raw,
+                f"无法获取真实执行行情：{', '.join(missing_actions)}")
+
+        ensure_job_owner(conn, job_name, biz_date, owner)
+        price_map = {code: bar["open"] for code, bar in bars.items()}
+        equity = _estimate_equity(conn, price_map)
+        cash = get_account(conn)["cash"]
+        positions = get_positions(conn)
+        name_map = {p["code"]: p["name"] for p in held_map.values()}
+        for cand in _load_candidates(conn, today):
+            name_map.setdefault(cand["code"], cand.get("name", ""))
+
+        order_ids: list[int] = []
+        with transaction(conn):
+            for action in feasible:
+                code = action["code"]
+                if code not in bars:
+                    continue
+                if action["action"] == "buy":
+                    held_value = (positions.get(code, {}).get("shares", 0)
+                                  * bars[code]["open"])
+                    plan = plan_buy(
+                        {"code": code, "name": name_map.get(code, ""),
+                         "suggested_weight": action["weight"],
+                         "ref_price": bars[code]["open"],
+                         "reason": action["reason"]},
+                        equity, cash, cfg.max_position_weight,
+                        held_value=held_value)
+                    if plan is None:
+                        rejected.append(f"{code} buy：无法生成买入计划")
+                        continue
+                    order_ids.append(create_order(
+                        conn, today, code, plan["name"], "buy",
+                        plan["target_weight"], plan["planned_shares"],
+                        plan["ref_price"], plan["reason"], commit=False,
+                        decision_at=decision_iso))
+                elif action["action"] in ("sell", "reduce"):
+                    held = positions.get(code)
+                    if held is None:
+                        rejected.append(f"{code} {action['action']}：当前无持仓")
+                        continue
+                    plan = plan_sell(code, name_map.get(code, ""),
+                                     action["action"], held["shares"],
+                                     action["reason"])
+                    if plan is None:
+                        rejected.append(f"{code} {action['action']}：无法生成卖出计划")
+                        continue
+                    order_ids.append(create_order(
+                        conn, today, code, plan["name"], "sell", 0.0,
+                        plan["planned_shares"], bars[code]["open"],
+                        plan["reason"], commit=False, decision_at=decision_iso))
+
+        events = process_pending_orders(
+            conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
+            price_source="realtime_snapshot",
+            max_position_weight=cfg.max_position_weight)
+
+        error_note = "；".join(rejected)[:2000]
+        run_id = None
+        try:
+            ensure_job_owner(conn, job_name, biz_date, owner)
+            with transaction(conn):
+                status_row = conn.execute(
+                    "SELECT status FROM ai_wakeups WHERE id=?",
+                    (wakeup_id,)).fetchone()
+                if status_row is None or status_row["status"] != "running":
+                    raise _AbortRun("唤醒已结束")
+                if _run_exists(conn, wakeup_id):
+                    raise _AbortRun("该唤醒已有复盘记录")
+                next_source = "fallback" if fallback else "wakeup"
+                next_reason = ("唤醒未给出有效下次时间，60 分钟兜底"
+                               if fallback else f"AI 唤醒 #{wakeup_id} 安排下次复盘")
+                next_id = schedule_wakeup(conn, scheduled_at, next_source,
+                                          next_reason, commit=False,
+                                          open_time=cfg.wakeup_open_time)
+                actual_next = conn.execute(
+                    "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
+                    (next_id,)).fetchone()["scheduled_at"]
+                next_iso = actual_next
+                run_id = _write_run_row(
+                    conn, wakeup_id, decision_iso, wake["source"] or "wakeup",
+                    payload, raw, "ok", error_note, actual_next)
+                _record_projection(conn, wakeup_id, today, feasible, name_map,
+                                   price_map)
+                completed_at = _iso(_now())
+                cur = conn.execute(
+                    "UPDATE ai_wakeups SET status='completed', completed_at=?, "
+                    "last_error='' WHERE id=? AND status='running'",
+                    (completed_at, wakeup_id))
+                if cur.rowcount != 1:
+                    raise _AbortRun("唤醒状态已被其他执行者改变")
+        except _AbortRun:
+            _finish_leased(conn, job_name, biz_date, owner, "skipped", "重复唤醒")
+            return {"status": "skipped", "wakeup_id": wakeup_id, "reason": "duplicate"}
+        _finish_leased(conn, job_name, biz_date, owner, "success",
+                       f"actions={len(feasible)} orders={len(order_ids)}")
+        return {
+            "status": "ok", "wakeup_id": wakeup_id, "run_id": run_id,
+            "decision_at": decision_iso, "quote_at": quote_at,
+            "actions": feasible, "rejected": rejected,
+            "orders": len(order_ids), "fills": len(events),
+            "next_wakeup_at": next_iso, "fallback": fallback,
+            "error": error_note,
+        }
+    except LeaseLostError as exc:
+        log.warning("唤醒租约丢失，停止写入：%s", exc)
+        return {"status": "skipped", "wakeup_id": wakeup_id, "reason": "租约丢失"}
+    except Exception as exc:
+        log.exception("AI 唤醒 %s 异常", wakeup_id)
+        try:
+            return _record_failure(conn, cfg, wakeup_id, job_name, biz_date,
+                                   owner, None, "", f"唤醒执行异常：{exc}")
+        except Exception:
+            log.exception("唤醒失败记录也失败 %s", wakeup_id)
+            return {"status": "failed", "wakeup_id": wakeup_id, "error": str(exc)}
+    finally:
+        heartbeat.stop()
+
+
+def run_due_wakeups(cfg: Settings) -> list[dict]:
+    """调度器每分钟调用：消费所有到期唤醒；单个失败不影响其他。"""
+    from ..db import connect
+    conn = connect(cfg.db_path)
+    client = None
+    results: list[dict] = []
+    try:
+        due = due_wakeups(conn, _now())
+        if not due:
+            return results
+        client = make_client(cfg)
+        for row in due:
+            try:
+                results.append(run_wakeup(conn, cfg, row["id"], client))
+            except Exception:
+                log.exception("到期唤醒 %s 处理异常", row["id"])
+    finally:
+        # 每分钟任务自行创建/释放 httpx 连接池，避免长期运行时累积。
+        http_client = getattr(client, "_client", None)
+        if http_client is not None and hasattr(http_client, "close"):
+            try:
+                http_client.close()
+            except Exception:  # 关闭失败不影响结果
+                log.debug("AI 客户端关闭失败", exc_info=True)
+        conn.close()
+    return results

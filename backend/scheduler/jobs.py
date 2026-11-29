@@ -47,6 +47,15 @@ def _morning_safe(cfg: Settings) -> None:
         conn.close()
 
 
+def _wakeup_safe(cfg: Settings) -> None:
+    """每分钟消费到期 AI 唤醒；异常隔离，绝不影响调度器存活。"""
+    from ..ai_analysis.wakeup import run_due_wakeups
+    try:
+        run_due_wakeups(cfg)
+    except Exception:
+        log.exception("AI 唤醒任务异常")
+
+
 def should_catchup(conn, cfg: Settings, now: dt.datetime | None = None) -> bool:
     """Only the current trading day may be caught up after the first daily slot."""
     tz = ZoneInfo(cfg.timezone)
@@ -114,10 +123,14 @@ def start_scheduler(cfg: Settings) -> BackgroundScheduler:
                                      timezone=cfg.timezone),
             args=[cfg], id=f"daily-{slot}", coalesce=True, max_instances=1,
             misfire_grace_time=1800)
+    sched.add_job(
+        _wakeup_safe, CronTrigger(minute="*", timezone=cfg.timezone),
+        args=[cfg], id="wakeup", coalesce=True, max_instances=1,
+        misfire_grace_time=55)
     sched.start()
     _scheduler = sched
     schedule_startup_catchup(cfg)
-    log.info("调度器已启动：上午 %s，盘后 %s（%s）",
+    log.info("调度器已启动：上午 %s，盘后 %s，AI 唤醒每分钟（%s）",
              cfg.morning_time, cfg.daily_times, cfg.timezone)
     return sched
 

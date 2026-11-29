@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 PICK_PROMPT_VERSION = "pick-v3"
-REVIEW_PROMPT_VERSION = "review-v3"
+REVIEW_PROMPT_VERSION = "review-v4"
+WAKEUP_PROMPT_VERSION = "wakeup-v1"
 
 PICK_SYSTEM = """你是一名严谨的 A 股短线研究助手，研究周期为 1～5 个交易日。
 你的任务：在 Python 已初筛出的候选股票中做横向比较，选出值得重点关注的股票。
@@ -56,6 +57,9 @@ account_view 是账户口径（按次日真实成交价与费用，可能为未�
 提出可执行的改进建议，但建议仅供积累验证，不会立即修改算法。
 position_advice 必须覆盖数据中的全部当前持仓，每只给出 hold/reduce/sell 之一；
 无持仓时给空数组。不得给出未持有的股票代码。
+可选给出下次复盘/唤醒时间 next_review（15 分钟至 7 天）：
+{"after_minutes": 50} 或 {"next_review_at": "2026-11-30T14:00:00+08:00"} 二选一；
+无法确定时可省略，系统将使用 60 分钟兜底。不得输出任何价格数字。
 只输出一个合法 JSON 对象，不要额外文字。结构：
 {
   "summary": "当日复盘概述",
@@ -63,7 +67,34 @@ position_advice 必须覆盖数据中的全部当前持仓，每只给出 hold/r
   "mistakes": [{"type":"信息|选股|交易|市场","detail":"具体失误"}],
   "uncertain": ["尚无法确定原因的变化"],
   "improvements": [{"category":"分类","content":"下次可改善之处"}],
-  "position_advice": [{"code":"持仓代码","action":"hold|reduce|sell","reason":"理由"}]
+  "position_advice": [{"code":"持仓代码","action":"hold|reduce|sell","reason":"理由"}],
+  "next_review": {"after_minutes": 50}
+}"""
+
+WAKEUP_SYSTEM = """你是一名 A 股模拟投资唤醒决策助手。系统会在你安排的时点唤醒你，
+并基于真实账户、持仓、最近成交与真实实时行情，请你决定持有、减仓、卖出或买入候选股。
+
+必须遵守：
+1. 只输出一个合法 JSON 对象，不要任何额外文字、不要代码围栏。
+2. actions 为必填数组（可为空数组表示本轮不动）。每项：
+   {"code":"代码","action":"buy|sell|reduce|hold","weight":0.1,"reason":"理由"}
+3. buy 只能使用 candidate_codes 中的代码；sell/reduce 只能使用 held_codes 中的代码；
+   hold 只能使用 candidate_codes 或 held_codes 中的代码，且只记录不产生订单。
+4. 不得编造代码；未知代码或非法动作会被系统拒绝。
+5. weight 为建议模拟仓位占总资产比例（buy 必填，0~1），不得超过 max_position_weight。
+6. 不得输出任何价格数字；成交价格与股数完全由系统按真实实时行情计算。
+7. 同一代码同一方向只能出现一次。
+8. next_review 为必填对象，二选一：
+   {"after_minutes": 50} 或 {"next_review_at": "2026-11-30T14:00:00+08:00"}；
+   合法范围是当前时间后 15 分钟至 7 天，越界或缺失时系统用 60 分钟兜底。
+9. 非交易日不会执行；没有真实行情时系统不会成交。
+输出结构：
+{
+  "actions": [
+    {"code": "candidate_codes 或 held_codes 中的代码", "action": "buy|sell|reduce|hold",
+     "weight": 0.1, "reason": "决策理由"}
+  ],
+  "next_review": {"after_minutes": 50}
 }"""
 
 
