@@ -70,7 +70,7 @@ class TestAPI:
         data = response.json()
         assert data["name"] == "nine-quarter"
         assert data["version"] == "3.0.0"
-        assert data["schema_version"] == 3
+        assert data["schema_version"] == 4
         assert data["database"] == "ok"
         assert data["latest_bar_date"] == "2026-11-09"
         assert data["active_job"] is None
@@ -106,7 +106,7 @@ class TestAPI:
 
         data = client.get("/api/status").json()
         assert data["version"] == "3.0.0"
-        assert data["schema_version"] == 3
+        assert data["schema_version"] == 4
         assert data["missing_decision_dates"] == ["2026-11-10"]
 
     def test_history_returns_corresponding_review_date(self, client):

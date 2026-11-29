@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Keep these statements free of semicolons so each can run inside the explicit
 # migration transaction as well as in the fresh-install SCHEMA script.
@@ -59,7 +59,20 @@ V3_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_news_publish_time ON news(publish_time)",
 )
 
+V4_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS order_attempts (
+        order_id INTEGER NOT NULL,
+        attempt_date TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (order_id, attempt_date)
+    )
+    """,
+)
+
+MIGRATION_DDL = V3_DDL + V4_DDL
 V3_SCHEMA = ";\n\n".join(V3_DDL) + ";"
+V4_SCHEMA = ";\n\n".join(V4_DDL) + ";"
 
 
 def _ensure_column(conn, table, column, ddl):
@@ -107,7 +120,7 @@ def migrate_database(db_path: Path) -> None:
             _ensure_column(conn, "job_runs", "lease_until", "TEXT DEFAULT ''")
             _ensure_column(conn, "job_runs", "heartbeat_at", "TEXT DEFAULT ''")
             _ensure_column(conn, "job_runs", "attempt", "INTEGER NOT NULL DEFAULT 0")
-            for statement in V3_DDL:
+            for statement in MIGRATION_DDL:
                 conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()

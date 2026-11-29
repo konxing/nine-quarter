@@ -38,7 +38,7 @@ V3.0 的核心不是增加选股功能，而是让系统长期运行后仍能回
 
 ## 3. 数据库迁移与兼容
 
-使用 `PRAGMA user_version`，V3 目标 schema 版本为 3。`init_db` 在检测到旧版本且数据库已有业务表时：
+使用 `PRAGMA user_version`，当前目标 schema 版本为 4。`init_db` 在检测到旧版本且数据库已有业务表时：
 
 1. 使用 SQLite backup API 备份到 `data/backups/`，文件名含原版本和时间戳。
 2. 在事务中按顺序执行迁移，任一失败则回滚，原库保持可用。
@@ -50,6 +50,7 @@ V3.0 的核心不是增加选股功能，而是让系统长期运行后仍能回
 - `review_attempts`：保存每次复盘的输入、输出、哈希、状态和副作用状态。
 - `orders.pick_id`：新买单关联推荐；旧数据允许 NULL。
 - `job_runs`：增加 `owner/lease_until/heartbeat_at/attempt`，复用现有 `(job_name,biz_date)` 唯一键。
+- `order_attempts`：按 `(order_id, attempt_date)` 记录失败尝试，避免同一天多次重试重复累计等待天数。
 - `trades(order_id)` 唯一索引。若旧库已有重复成交，迁移明确报错并保留备份，不自动删除账目。
 - 必要索引：任务租约、订单推荐、成交日期、新闻发布时间。
 

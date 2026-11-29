@@ -117,10 +117,10 @@ def test_v2_database_is_backed_up_and_migrated(tmp_path):
     init_db(db)
     conn = connect(db)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert "pick_id" in columns(conn, "orders")
         assert {"owner", "lease_until", "heartbeat_at", "attempt"} <= columns(conn, "job_runs")
-        assert {"decision_attempts", "review_attempts"} <= tables(conn)
+        assert {"decision_attempts", "review_attempts", "order_attempts"} <= tables(conn)
         assert {
             "id", "run_date", "attempt_no", "rule_version", "model",
             "prompt_version", "schema_version", "ai_temperature", "screen_json",
@@ -159,6 +159,7 @@ def test_v2_database_is_backed_up_and_migrated(tmp_path):
         assert "pick_id" not in columns(backup, "orders")
         assert "lease_until" not in columns(backup, "job_runs")
         assert "decision_attempts" not in tables(backup)
+        assert "order_attempts" not in tables(backup)
         assert backup.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1
         assert backup.execute("SELECT message FROM job_runs").fetchone()[0] == "old-message"
     finally:
@@ -188,6 +189,7 @@ def test_duplicate_trade_order_id_aborts_without_data_loss(tmp_path):
         assert "pick_id" not in columns(conn, "orders")
         assert "lease_until" not in columns(conn, "job_runs")
         assert "decision_attempts" not in tables(conn)
+        assert "order_attempts" not in tables(conn)
         assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM job_runs").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM news").fetchone()[0] == 1
@@ -209,10 +211,10 @@ def test_fresh_in_memory_schema_contains_all_v3_objects():
     conn = sqlite3.connect(":memory:")
     try:
         conn.executescript(SCHEMA)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert "pick_id" in columns(conn, "orders")
         assert {"owner", "lease_until", "heartbeat_at", "attempt"} <= columns(conn, "job_runs")
-        assert {"decision_attempts", "review_attempts"} <= tables(conn)
+        assert {"decision_attempts", "review_attempts", "order_attempts"} <= tables(conn)
         indexes = {row[1] for row in conn.execute(
             "SELECT type,name FROM sqlite_master WHERE type='index'")}
         assert {
@@ -228,17 +230,37 @@ def test_fresh_file_database_is_v3_without_a_backup(tmp_path):
     init_db(db)
     conn = connect(db)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
-        assert {"decision_attempts", "review_attempts"} <= tables(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert {"decision_attempts", "review_attempts", "order_attempts"} <= tables(conn)
     finally:
         conn.close()
     assert not (tmp_path / "backups").exists()
+
+
+def test_v3_database_upgrades_to_v4_with_order_attempts(tmp_path):
+    db = tmp_path / "nine-quarter.db"
+    create_v2_fixture(db)
+    init_db(db)
+    conn = connect(db)
+    conn.execute("DROP TABLE order_attempts")
+    conn.execute("PRAGMA user_version=3")
+    conn.commit()
+    conn.close()
+
+    init_db(db)
+    conn = connect(db)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert "order_attempts" in tables(conn)
+    finally:
+        conn.close()
+    assert len(list((tmp_path / "backups").glob("*.db"))) == 2
 
 
 def test_release_version_and_schema_version_interfaces():
     from backend.migrations import SCHEMA_VERSION
     from backend.version import APP_VERSION, app_version
 
-    assert SCHEMA_VERSION == 3
+    assert SCHEMA_VERSION == 4
     assert APP_VERSION == "3.0.0"
     assert app_version() == "3.0.0"

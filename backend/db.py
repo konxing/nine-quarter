@@ -8,7 +8,7 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from .migrations import SCHEMA_VERSION, V3_SCHEMA, migrate_database
+from .migrations import SCHEMA_VERSION, V3_SCHEMA, V4_SCHEMA, migrate_database
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stocks (
@@ -139,6 +139,15 @@ CREATE TABLE IF NOT EXISTS orders (
     pick_id INTEGER
 );
 
+-- A failed order is counted at most once per trading date, regardless of scheduler retries.
+-- Separate table avoids rewriting existing orders when upgrading an older SQLite database.
+CREATE TABLE IF NOT EXISTS order_attempts (
+    order_id INTEGER NOT NULL,
+    attempt_date TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (order_id, attempt_date)
+);
+
 CREATE TABLE IF NOT EXISTS trades (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id INTEGER NOT NULL,
@@ -253,7 +262,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-""" + V3_SCHEMA + f"""
+""" + V3_SCHEMA + V4_SCHEMA + f"""
 
 PRAGMA user_version = {SCHEMA_VERSION};
 """

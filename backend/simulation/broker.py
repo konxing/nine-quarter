@@ -48,8 +48,17 @@ def create_order(conn: sqlite3.Connection, decision_date: str, code: str,
     return cur.lastrowid
 
 
-def _wait_or_expire(conn, order, expire_days: int) -> str:
-    """推进等待天数；调用方事务负责提交或回滚。"""
+def _wait_or_expire(conn, order, expire_days: int, trade_date: str,
+                    reason: str) -> str:
+    """同一交易日只计一次失败等待；调用方事务负责提交或回滚。"""
+    attempt = conn.execute(
+        "INSERT OR IGNORE INTO order_attempts(order_id,attempt_date,reason) "
+        "VALUES (?,?,?)", (order["id"], trade_date, reason))
+    if attempt.rowcount == 0:
+        conn.execute(
+            "UPDATE orders SET status='pending', updated_at=datetime('now') "
+            "WHERE id=? AND status='processing'", (order["id"],))
+        return "pending"
     wait = order["wait_days"] + 1
     status = "expired" if wait >= expire_days else "pending"
     conn.execute(
@@ -152,7 +161,7 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
             code = o["code"]
             bar = bars.get(code)
             if bar is None:
-                action = _wait_or_expire(conn, o, expire_days)
+                action = _wait_or_expire(conn, o, expire_days, trade_date, "无当日行情")
                 events.append(dict(order_id=order_id, code=code, action=action,
                                    reason="无当日行情"))
                 continue
@@ -160,7 +169,7 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
             if o["side"] == "buy":
                 ok, price, reason = fill_check_buy(code, bar, is_st)
                 if not ok:
-                    action = _wait_or_expire(conn, o, expire_days)
+                    action = _wait_or_expire(conn, o, expire_days, trade_date, reason)
                     events.append(dict(order_id=order_id, code=code, action=action,
                                        reason=reason))
                     continue
@@ -168,7 +177,7 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                     conn, code, price, o["planned_shares"], cost_kwargs,
                     trade_date=trade_date, max_position_weight=max_position_weight)
                 if shares <= 0:
-                    action = _wait_or_expire(conn, o, expire_days)
+                    action = _wait_or_expire(conn, o, expire_days, trade_date, "无法成交")
                     cash_only = _affordable_buy_shares(
                         conn, code, price, o["planned_shares"], cost_kwargs,
                         trade_date=trade_date, max_position_weight=1.0)
@@ -188,13 +197,13 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
             # 卖出路径。
             elig = eligible_shares(conn, code, trade_date)
             if elig <= 0:
-                action = _wait_or_expire(conn, o, expire_days)
+                action = _wait_or_expire(conn, o, expire_days, trade_date, "T+1 可卖不足")
                 events.append(dict(order_id=order_id, code=code, action=action,
                                    reason="T+1 可卖不足"))
                 continue
             ok, price, reason = fill_check_sell(code, bar, is_st)
             if not ok:
-                action = _wait_or_expire(conn, o, expire_days)
+                action = _wait_or_expire(conn, o, expire_days, trade_date, reason)
                 events.append(dict(order_id=order_id, code=code, action=action,
                                    reason=reason))
                 continue
