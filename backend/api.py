@@ -35,6 +35,38 @@ def _rows(conn, q, params=()) -> list[dict]:
     return [dict(r) for r in conn.execute(q, params)]
 
 
+def _parse_datetime(value: object) -> datetime | None:
+    """Parse persisted ISO timestamps and normalize comparisons to aware UTC."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _next_ai_wakeup(conn: sqlite3.Connection) -> dict | None:
+    now = datetime.now(timezone.utc)
+    candidates = []
+    for row in _rows(conn, "SELECT * FROM ai_wakeups WHERE status='pending'"):
+        scheduled_at = _parse_datetime(row["scheduled_at"])
+        if scheduled_at is not None and scheduled_at > now:
+            candidates.append((scheduled_at, row["id"], row))
+    return min(candidates, key=lambda item: (item[0], item[1]))[2] if candidates else None
+
+
+def _latest_ai_review(conn: sqlite3.Connection) -> dict | None:
+    candidates = []
+    for row in _rows(conn, "SELECT * FROM ai_review_runs"):
+        run_at = _parse_datetime(row["run_at"])
+        if run_at is not None:
+            candidates.append((run_at, row["id"], row))
+    return max(candidates, key=lambda item: (item[0], item[1]))[2] if candidates else None
+
+
 @router.get("/health")
 def health():
     conn = _conn()
@@ -145,7 +177,7 @@ def account():
             raise HTTPException(404, "账户未初始化")
         snaps = _rows(conn, "SELECT * FROM account_daily ORDER BY date DESC LIMIT 60")
         positions = []
-        lots = _rows(conn, "SELECT code,SUM(shares) shares,SUM(cost_amount) cost "
+        lots = _rows(conn, "SELECT code,SUM(shares) shares,COALESCE(SUM(cost_amount),0) cost "
                            "FROM position_lots GROUP BY code HAVING SUM(shares)>0")
         total_assets = snaps[0]["total_assets"] if snaps else acc["cash"]
         for lot in lots:
@@ -156,22 +188,41 @@ def account():
             name = conn.execute("SELECT name,industry FROM stocks WHERE code=?",
                                 (code,)).fetchone()
             price = px["close"] if px else None
-            mv = lot["shares"] * (price if price is not None else lot["cost"] / lot["shares"])
+            cost = lot["cost"]
+            mv = lot["shares"] * (price if price is not None else cost / lot["shares"])
+            unrealized_pnl = round(mv - cost, 2)
             advice = conn.execute(
                 "SELECT decision_date,action,reason,ref_price FROM position_decisions "
                 "WHERE code=? ORDER BY decision_date DESC, id DESC LIMIT 1",
                 (code,)).fetchone()
+            last_buy = conn.execute(
+                "SELECT id,filled_date,decision_date,filled_price,reason FROM orders "
+                "WHERE code=? AND side='buy' AND status='filled' "
+                "ORDER BY CASE WHEN filled_date IS NOT NULL AND filled_date<>'' "
+                "THEN filled_date ELSE decision_date END DESC, id DESC LIMIT 1",
+                (code,)).fetchone()
             positions.append({
                 "code": code, "name": name["name"] if name else "",
                 "industry": name["industry"] if name else "",
-                "shares": lot["shares"], "avg_cost": round(lot["cost"] / lot["shares"], 3),
+                "shares": lot["shares"], "avg_cost": round(cost / lot["shares"], 3),
+                "cost_amount": cost,
                 "latest_price": price, "price_date": px["date"] if px else None,
                 "market_value": round(mv, 2),
-                "unrealized_pnl": round(mv - lot["cost"], 2),
+                "unrealized_pnl": unrealized_pnl,
+                "unrealized_pct": unrealized_pnl / cost if cost else None,
                 "weight": round(mv / total_assets, 4) if total_assets else 0,
+                "last_buy_date": ((last_buy["filled_date"] or last_buy["decision_date"])
+                                  if last_buy else None),
+                "last_buy_price": last_buy["filled_price"] if last_buy else None,
+                "last_buy_reason": (last_buy["reason"] or None) if last_buy else None,
+                "last_buy_order_id": last_buy["id"] if last_buy else None,
                 "ai_advice": dict(advice) if advice else None,
             })
-        return {"account": dict(acc), "snapshots": snaps, "positions": positions}
+        return {
+            "account": dict(acc), "snapshots": snaps, "positions": positions,
+            "next_ai_wakeup": _next_ai_wakeup(conn),
+            "latest_ai_review": _latest_ai_review(conn),
+        }
     finally:
         conn.close()
 
