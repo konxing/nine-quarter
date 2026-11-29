@@ -400,14 +400,15 @@ def data_readiness(db_path: Path | str, now: dt.datetime | None = None) -> dict:
         try:
             active = conn.execute(
                 "SELECT COUNT(*) FROM stocks WHERE type='1' AND status='1'").fetchone()[0]
-            latest = conn.execute("SELECT MAX(date) FROM daily_bars").fetchone()[0]
+            current = now or dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+            cutoff = (current.date() - dt.timedelta(days=1)).isoformat()
+            latest = conn.execute(
+                "SELECT MAX(date) FROM daily_bars WHERE date<=?", (cutoff,)).fetchone()[0]
             state["active"] = active
             state["latest_date"] = latest
             if not active or not latest:
                 state["detail"] = "股票池或日线数据为空"
                 return state
-            current = now or dt.datetime.now(ZoneInfo("Asia/Shanghai"))
-            cutoff = (current.date() - dt.timedelta(days=1)).isoformat()
             expected = conn.execute(
                 "SELECT MAX(date) FROM trade_calendar "
                 "WHERE is_trading_day=1 AND date<=?", (cutoff,)).fetchone()[0]
@@ -417,8 +418,7 @@ def data_readiness(db_path: Path | str, now: dt.datetime | None = None) -> dict:
                 return state
             if latest != expected:
                 state["detail"] = (
-                    f"数据不是最近已完成交易日：应为 {expected}，实际 {latest}"
-                    "（当天尚未收盘的数据不计入）")
+                    f"数据不是最近已完成交易日：应为 {expected}，实际 {latest}")
                 return state
             have = conn.execute(
                 "SELECT COUNT(DISTINCT b.code) FROM daily_bars b "

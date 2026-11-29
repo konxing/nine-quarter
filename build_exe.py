@@ -29,8 +29,9 @@ def _tcl_environment(base_prefix: Path, source: dict | None = None) -> dict:
 
 
 def _base_prefix(python: str) -> Path:
+    """Read the target's install path with UTF-8 output on Windows."""
     result = subprocess.run(
-        [python, "-c", "import sys;print(sys.base_prefix)"],
+        [python, "-E", "-X", "utf8", "-c", "import sys;print(sys.base_prefix)"],
         capture_output=True, text=True, encoding="utf-8", check=True)
     return Path(result.stdout.strip())
 

@@ -176,6 +176,17 @@ class TestDetect:
         assert state["expected_date"] == "2026-11-27"
         assert state["ready"] is True
 
+    def test_monday_with_same_day_bars_still_checks_friday(self, root):
+        now = dt.datetime(2026, 11, 30, 17, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        db = self._seed_calendar_readiness(
+            root, "2026-11-27", ["2026-11-27", "2026-11-30"])
+        with sqlite3.connect(db) as conn:
+            conn.execute("INSERT INTO daily_bars VALUES ('sh.600000', '2026-11-30', 10)")
+
+        state = core.data_readiness(db, now=now)
+        assert state["latest_date"] == state["expected_date"] == "2026-11-27"
+        assert state["ready"] is True
+
     def test_tuesday_requires_completed_monday_data(self, root):
         db = self._seed_calendar_readiness(
             root, "2026-11-27", ["2026-11-27", "2026-11-30"])
