@@ -5,8 +5,8 @@
   --text: #1f2733;
   --text-sub: #667085;
   --primary: #2563eb;
-  --up: #d43a3a;   /* A股习惯：涨红 */
-  --down: #0e9f58; /* 跌绿 */
+  --up: #c92f2f;   /* A股习惯：涨红；深色保证小字号对比度 */
+  --down: #087f46; /* 跌绿；深色保证小字号对比度 */
   --radius: 10px;
 }
 
@@ -190,6 +190,14 @@ body {
 
 .table-wrap {
   overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+}
+
+.table-wrap:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  border-radius: 6px;
 }
 
 table {
@@ -230,6 +238,13 @@ th.num {
   max-width: 320px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.cell-reason {
+  min-width: 220px;
+  max-width: 320px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* ---------- 徽章 ---------- */
@@ -497,23 +512,301 @@ th.num {
   cursor: not-allowed;
 }
 
-/* ---------- SVG 走势 ---------- */
+/* ---------- 账户多曲线 ---------- */
 
-.sparkline-box {
-  width: 100%;
+.chart-selector {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 
-.sparkline-box svg {
-  width: 100%;
-  height: 160px;
-  display: block;
+.chart-selector button {
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--card-bg);
+  color: var(--text-sub);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
 }
 
-.sparkline-labels {
+.chart-selector button:hover {
+  border-color: #a9c2fa;
+  color: var(--primary);
+  background: #f8faff;
+}
+
+.chart-selector button[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: #eef2ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.chart-selector button:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.chart-caption {
   display: flex;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 16px;
   color: var(--text-sub);
   font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.chart-metrics {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  margin: 0 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.chart-metrics > div {
+  min-width: 0;
+  padding: 10px 12px;
+  border-right: 1px solid var(--border);
+}
+
+.chart-metrics > div:last-child {
+  border-right: 0;
+}
+
+.chart-metrics dt {
+  color: var(--text-sub);
+  font-size: 11px;
+  margin-bottom: 3px;
+}
+
+.chart-metrics dd {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.chart-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  color: var(--text-sub);
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.chart-legend-line,
+.chart-legend-baseline {
+  width: 20px;
+  height: 0;
+  border-top: 2px solid var(--primary);
+}
+
+.chart-legend-baseline {
+  margin-left: 8px;
+  border-top: 1px dashed #7b8494;
+}
+
+.chart-canvas {
+  width: 100%;
+  height: 260px;
+}
+
+.portfolio-chart-svg {
+  display: block;
+  color: var(--primary);
+}
+
+.portfolio-chart-svg.up {
+  color: var(--up);
+}
+
+.portfolio-chart-svg.down {
+  color: var(--down);
+}
+
+.portfolio-chart-svg.flat {
+  color: var(--primary);
+}
+
+.chart-gridline line {
+  stroke: var(--border);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.chart-gridline text,
+.chart-x-label {
+  fill: var(--text-sub);
+  font-family: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-baseline {
+  stroke: #7b8494;
+  stroke-width: 1;
+  stroke-dasharray: 5 4;
+  vector-effect: non-scaling-stroke;
+}
+
+.chart-line {
+  stroke: currentColor;
+  stroke-width: 2.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.chart-point {
+  fill: currentColor;
+  stroke: var(--card-bg);
+  stroke-width: 2;
+}
+
+.chart-empty {
+  margin: 20px 0 8px;
+  padding: 28px 16px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  text-align: center;
+}
+
+/* ---------- AI 唤醒摘要 ---------- */
+
+.card-heading-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.wakeup-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.wakeup-grid section {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.wakeup-grid h3 {
+  margin-bottom: 10px;
+}
+
+.wakeup-primary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-bottom: 12px;
+}
+
+.wakeup-primary strong {
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-list {
+  display: grid;
+  gap: 9px;
+  margin: 0;
+}
+
+.detail-list > div {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: 10px;
+}
+
+.detail-list dt {
+  color: var(--text-sub);
+  font-size: 12px;
+}
+
+.detail-list dd {
+  margin: 0;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.detail-text,
+.detail-error {
+  white-space: pre-wrap;
+}
+
+.detail-error {
+  color: #b42318;
+}
+
+.wakeup-empty {
+  margin: 0;
+  padding: 18px 0 6px;
+}
+
+@media (max-width: 720px) {
+  .chart-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .chart-metrics > div {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .chart-metrics > div:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .chart-metrics > div:last-child {
+    border-bottom: 0;
+  }
+
+  .wakeup-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 520px) {
+  .card {
+    padding: 14px;
+  }
+
+  .chart-selector {
+    gap: 6px;
+  }
+
+  .chart-selector button {
+    flex: 1 1 calc(33.333% - 6px);
+    padding-inline: 8px;
+  }
+
+  .chart-canvas {
+    height: 220px;
+  }
+
+  .chart-metrics > div {
+    padding: 9px 10px;
+  }
+
+  .detail-list > div {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
 }
 
 a {

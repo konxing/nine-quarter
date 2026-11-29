@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useId, useRef, useState } from "react";
 import {
   ApiError,
   getAccount,
@@ -7,6 +8,8 @@ import {
   getTrades,
   type AccountResponse,
   type AccountSnapshot,
+  type AIReviewRun,
+  type AIWakeup,
   type Order,
   type Position,
   type Trade,
@@ -46,10 +49,9 @@ export default function PortfolioPage() {
     return { account, orders: ordersRes.orders, trades: tradesRes.trades };
   }, []);
 
+  const snapshots = sortSnapshots(data?.account?.snapshots ?? []);
   const latest: AccountSnapshot | null =
-    data?.account && data.account.snapshots.length > 0
-      ? data.account.snapshots[0]
-      : null;
+    snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
 
   return (
     <div>
@@ -71,52 +73,65 @@ export default function PortfolioPage() {
                 <Stat
                   label="总资产"
                   value={fmtMoney(
-                    latest ? latest.total_assets : data.account.account.cash
+                    finiteNumber(latest ? latest.total_assets : data.account.account.cash)
                   )}
                   note={latest ? `快照日期 ${latest.date}` : "暂无快照，以可用资金计"}
                 />
                 <Stat
                   label="可用资金"
-                  value={fmtMoney(data.account.account.cash)}
-                  note={`初始资金 ${fmtMoney(data.account.account.initial_capital)}`}
+                  value={fmtMoney(finiteNumber(data.account.account.cash))}
+                  note={`初始资金 ${fmtMoney(finiteNumber(data.account.account.initial_capital))}`}
                 />
                 <Stat
                   label="累计收益率"
-                  value={fmtPctFraction(latest ? latest.cum_return : null)}
-                  valueClass={pnlClass(latest ? latest.cum_return : null)}
+                  value={fmtPctFraction(finiteNumber(latest?.cum_return))}
+                  valueClass={pnlClass(finiteNumber(latest?.cum_return))}
                 />
                 <Stat
                   label="最大回撤"
                   value={
-                    latest ? fmtPctFraction(latest.max_drawdown, false) : DASH
+                    latest ? fmtPctFraction(finiteNumber(latest.max_drawdown), false) : DASH
                   }
                   note="回撤幅度（相对资产峰值）"
                 />
                 <Stat
                   label="已实现盈亏"
-                  value={fmtSignedMoney(data.account.account.realized_pnl)}
-                  valueClass={pnlClass(data.account.account.realized_pnl)}
+                  value={fmtSignedMoney(finiteNumber(data.account.account.realized_pnl))}
+                  valueClass={pnlClass(finiteNumber(data.account.account.realized_pnl))}
                 />
                 {latest ? (
                   <Stat
                     label="浮动盈亏"
-                    value={fmtSignedMoney(latest.unrealized_pnl)}
-                    valueClass={pnlClass(latest.unrealized_pnl)}
+                    value={fmtSignedMoney(finiteNumber(latest.unrealized_pnl))}
+                    valueClass={pnlClass(finiteNumber(latest.unrealized_pnl))}
                   />
                 ) : null}
               </div>
 
               <div className="card">
-                <h2>总资产走势（最近 {data.account.snapshots.length} 个快照）</h2>
-                <AssetSparkline snapshots={data.account.snapshots} />
+                <h2>资产与收益走势</h2>
+                <PortfolioChart
+                  snapshots={data.account.snapshots}
+                  initialCapital={data.account.account.initial_capital}
+                />
               </div>
+
+              <AIWakeupCard
+                wakeup={data.account.next_ai_wakeup}
+                review={data.account.latest_ai_review}
+              />
 
               <div className="card">
                 <h2>当前持仓</h2>
                 {data.account.positions.length === 0 ? (
                   <p className="hint">当前无持仓</p>
                 ) : (
-                  <div className="table-wrap">
+                  <div
+                    className="table-wrap"
+                    tabIndex={0}
+                    role="region"
+                    aria-label="当前持仓表格，可横向滚动"
+                  >
                     <table>
                       <thead>
                         <tr>
@@ -124,10 +139,14 @@ export default function PortfolioPage() {
                           <th>行业</th>
                           <th className="num">股数</th>
                           <th className="num">成本价</th>
+                          <th className="num">成本金额</th>
                           <th className="num">最新价（日期）</th>
                           <th className="num">市值</th>
                           <th className="num">浮动盈亏</th>
+                          <th className="num">浮动收益率</th>
                           <th className="num">仓位占比</th>
+                          <th>最近买入（日期 / 价格 / 订单 ID）</th>
+                          <th>最近买入理由</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -137,17 +156,37 @@ export default function PortfolioPage() {
                               {pos.code} {pos.name}
                             </td>
                             <td>{pos.industry || DASH}</td>
-                            <td className="num">{fmtInt(pos.shares)}</td>
-                            <td className="num">{fmtNum(pos.avg_cost, 3)}</td>
+                            <td className="num">{fmtInt(finiteNumber(pos.shares))}</td>
                             <td className="num">
-                              {fmtNum(pos.latest_price)}
+                              {fmtNum(finiteNumber(pos.avg_cost), 3)}
+                            </td>
+                            <td className="num">
+                              {fmtMoney(finiteNumber(pos.cost_amount))}
+                            </td>
+                            <td className="num">
+                              {fmtNum(finiteNumber(pos.latest_price))}
                               {pos.price_date ? `（${pos.price_date}）` : ""}
                             </td>
-                            <td className="num">{fmtMoney(pos.market_value)}</td>
-                            <td className={`num ${pnlClass(pos.unrealized_pnl)}`}>
-                              {fmtSignedMoney(pos.unrealized_pnl)}
+                            <td className="num">
+                              {fmtMoney(finiteNumber(pos.market_value))}
                             </td>
-                            <td className="num">{fmtWeight(pos.weight)}</td>
+                            <td className={`num ${pnlClass(finiteNumber(pos.unrealized_pnl))}`}>
+                              {fmtSignedMoney(finiteNumber(pos.unrealized_pnl))}
+                            </td>
+                            <td className={`num ${pnlClass(finiteNumber(pos.unrealized_pct))}`}>
+                              {fmtPctFraction(finiteNumber(pos.unrealized_pct))}
+                            </td>
+                            <td className="num">
+                              {fmtWeight(finiteNumber(pos.weight))}
+                            </td>
+                            <td>
+                              {pos.last_buy_date || DASH} /{" "}
+                              {fmtNum(finiteNumber(pos.last_buy_price))} /{" "}
+                              {pos.last_buy_order_id ?? DASH}
+                            </td>
+                            <td className="cell-reason">
+                              {pos.last_buy_reason?.trim() || "未记录"}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -332,50 +371,535 @@ function AdviceCard({ positions }: { positions: Position[] }) {
   );
 }
 
-/** 轻量 SVG 折线：总资产走势（snapshots 按日期降序传入，内部反转为升序）。 */
-function AssetSparkline({ snapshots }: { snapshots: AccountSnapshot[] }) {
-  if (snapshots.length < 2) {
-    return <p className="hint">快照不足两条，暂无走势可绘制</p>;
+type ChartKey =
+  | "total_assets"
+  | "cash"
+  | "market_value"
+  | "realized_pnl"
+  | "unrealized_pnl"
+  | "max_drawdown";
+
+type ChartKind = "asset" | "pnl" | "drawdown";
+
+interface ChartConfig {
+  label: string;
+  field: ChartKey;
+  kind: ChartKind;
+  baseline: "initial" | "zero" | "none";
+}
+
+const CHART_SERIES: Record<ChartKey, ChartConfig> = {
+  total_assets: {
+    label: "总资产",
+    field: "total_assets",
+    kind: "asset",
+    baseline: "initial",
+  },
+  cash: {
+    label: "可用资金",
+    field: "cash",
+    kind: "asset",
+    baseline: "initial",
+  },
+  market_value: {
+    label: "持仓市值",
+    field: "market_value",
+    kind: "asset",
+    baseline: "none",
+  },
+  realized_pnl: {
+    label: "已实现盈亏",
+    field: "realized_pnl",
+    kind: "pnl",
+    baseline: "zero",
+  },
+  unrealized_pnl: {
+    label: "浮动盈亏",
+    field: "unrealized_pnl",
+    kind: "pnl",
+    baseline: "zero",
+  },
+  max_drawdown: {
+    label: "最大回撤",
+    field: "max_drawdown",
+    kind: "drawdown",
+    baseline: "zero",
+  },
+};
+
+const CHART_OPTIONS = (Object.keys(CHART_SERIES) as ChartKey[]).map((key) => ({
+  key,
+  label: CHART_SERIES[key].label,
+}));
+
+interface ChartPoint {
+  snapshot: AccountSnapshot;
+  value: number;
+}
+
+function PortfolioChart({
+  snapshots,
+  initialCapital,
+}: {
+  snapshots: AccountSnapshot[];
+  initialCapital: number;
+}) {
+  const [selected, setSelected] = useState<ChartKey>("total_assets");
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const gradientId = `chart-fill-${useId().replace(/:/g, "")}`;
+  const [size, setSize] = useState({ width: 720, height: 260 });
+  const config = CHART_SERIES[selected];
+  const ordered = sortSnapshots(snapshots);
+  const points: ChartPoint[] = ordered.flatMap((snapshot) => {
+    const value = finiteNumber(snapshot[config.field]);
+    return value === null ? [] : [{ snapshot, value }];
+  });
+  const hasPoints = points.length > 0;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const updateSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      setSize((current) =>
+        Math.abs(current.width - rect.width) < 1 &&
+        Math.abs(current.height - rect.height) < 1
+          ? current
+          : { width: rect.width, height: rect.height }
+      );
+    };
+    updateSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [hasPoints]);
+
+  const first = points[0] ?? null;
+  const last = points[points.length - 1] ?? null;
+  const values = points.map((point) => point.value);
+  const min = values.length > 0 ? Math.min(...values) : null;
+  const max = values.length > 0 ? Math.max(...values) : null;
+  const omitted = ordered.length - points.length;
+  const baselineValue =
+    config.baseline === "initial"
+      ? finiteNumber(initialCapital)
+      : config.baseline === "zero"
+        ? 0
+        : null;
+  const change = first && last ? last.value - first.value : 0;
+  const trendClass =
+    config.kind === "drawdown"
+      ? "down"
+      : config.kind === "pnl"
+        ? pnlClass(last?.value)
+        : pnlClass(change);
+  const chartLabel = `${config.label}走势，${points.length} 个有效快照${
+    first && last
+      ? `，${first.snapshot.date} 至 ${last.snapshot.date}，开始 ${formatChartValue(first.value, config)}，最新 ${formatChartValue(last.value, config)}`
+      : ""
+  }`;
+
+  const margin = {
+    top: 18,
+    right: 16,
+    bottom: 36,
+    left: size.width < 440 ? 82 : 102,
+  };
+  const plotWidth = Math.max(1, size.width - margin.left - margin.right);
+  const plotHeight = Math.max(1, size.height - margin.top - margin.bottom);
+  const domainValues = [...values, ...(baselineValue === null ? [] : [baselineValue])];
+  let domainMin = domainValues.length > 0 ? Math.min(...domainValues) : 0;
+  let domainMax = domainValues.length > 0 ? Math.max(...domainValues) : 1;
+  if (config.kind === "drawdown") domainMin = Math.max(0, domainMin);
+  let span = domainMax - domainMin;
+  if (span === 0) {
+    const padding = config.kind === "drawdown" ? 0.01 : Math.max(Math.abs(domainMin) * 0.05, 1);
+    domainMin -= padding;
+    domainMax += padding;
+    if (config.kind === "drawdown") domainMin = 0;
+    span = domainMax - domainMin;
+  } else {
+    const padding = span * 0.08;
+    domainMin -= padding;
+    domainMax += padding;
+    if (config.kind === "drawdown") domainMin = 0;
+    span = domainMax - domainMin;
   }
-  const asc = [...snapshots].reverse();
-  const values = asc.map((s) => s.total_assets);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const W = 600;
-  const H = 140;
-  const PAD = 8;
-  const span = max - min || 1;
-  const points = asc
-    .map((s, i) => {
-      const x = PAD + (i / (asc.length - 1)) * (W - PAD * 2);
-      const y = H - PAD - ((s.total_assets - min) / span) * (H - PAD * 2);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
+  const xFor = (index: number) =>
+    points.length === 1
+      ? margin.left + plotWidth / 2
+      : margin.left + (index / (points.length - 1)) * plotWidth;
+  const yFor = (value: number) =>
+    margin.top + ((domainMax - value) / span) * plotHeight;
+  const coordinates = points.map((point, index) => ({
+    x: xFor(index),
+    y: yFor(point.value),
+  }));
+  const linePath = coordinates
+    .map((point, index) => `${index === 0 ? "M" : "L"}${point.x.toFixed(2)},${point.y.toFixed(2)}`)
     .join(" ");
-  const first = asc[0];
-  const last = asc[asc.length - 1];
+  const areaPath =
+    coordinates.length > 1
+      ? `M${coordinates[0].x.toFixed(2)},${(margin.top + plotHeight).toFixed(2)} L${coordinates
+          .map((point) => `${point.x.toFixed(2)},${point.y.toFixed(2)}`)
+          .join(" L")} L${coordinates[coordinates.length - 1].x.toFixed(2)},${(margin.top + plotHeight).toFixed(2)} Z`
+      : "";
+  const xLabelIndexes =
+    points.length === 1
+      ? [0]
+      : points.length === 2
+        ? [0, 1]
+        : [0, Math.floor((points.length - 1) / 2), points.length - 1];
+
   return (
-    <div className="sparkline-box">
-      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label="总资产走势折线图">
-        <polyline
-          points={points}
-          fill="none"
-          stroke="#2563eb"
-          strokeWidth="2"
-          vectorEffect="non-scaling-stroke"
-        />
-      </svg>
-      <div className="sparkline-labels">
+    <div className="portfolio-chart">
+      <div className="chart-selector" role="group" aria-label="选择账户曲线">
+        {CHART_OPTIONS.map((option) => (
+          <button
+            key={option.key}
+            type="button"
+            aria-pressed={selected === option.key}
+            onClick={() => setSelected(option.key)}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="chart-caption">
         <span>
-          {first.date}：{fmtMoney(first.total_assets)}
+          {config.label} · 按日期升序 · {points.length}/{ordered.length} 个有效快照
         </span>
-        <span>
-          区间 {fmtMoney(min)} ~ {fmtMoney(max)}
-        </span>
-        <span>
-          {last.date}：{fmtMoney(last.total_assets)}
-        </span>
+        {config.kind === "drawdown" ? <span>正数表示相对资产峰值的回撤幅度</span> : null}
+      </div>
+
+      {hasPoints ? (
+        <>
+          <dl className="chart-metrics" aria-label={`${config.label}区间摘要`}>
+            <div>
+              <dt>开始{first ? ` · ${first.snapshot.date}` : ""}</dt>
+              <dd>{first ? formatChartValue(first.value, config) : DASH}</dd>
+            </div>
+            <div>
+              <dt>结束{last ? ` · ${last.snapshot.date}` : ""}</dt>
+              <dd>{last ? formatChartValue(last.value, config) : DASH}</dd>
+            </div>
+            <div>
+              <dt>最小</dt>
+              <dd>{min === null ? DASH : formatChartValue(min, config)}</dd>
+            </div>
+            <div>
+              <dt>最大</dt>
+              <dd>{max === null ? DASH : formatChartValue(max, config)}</dd>
+            </div>
+            <div>
+              <dt>最新{last ? ` · ${last.snapshot.date}` : ""}</dt>
+              <dd className={trendClass}>
+                {last ? formatChartValue(last.value, config) : DASH}
+              </dd>
+            </div>
+          </dl>
+
+          <div className="chart-legend">
+            <span className="chart-legend-line" aria-hidden="true" />
+            <span>{config.label}</span>
+            {baselineValue !== null ? (
+              <>
+                <span className="chart-legend-baseline" aria-hidden="true" />
+                <span>
+                  {config.baseline === "initial" ? "初始资金" : "零基准"}{" "}
+                  {formatChartValue(baselineValue, config)}
+                </span>
+              </>
+            ) : null}
+            {omitted > 0 ? <span>{omitted} 条无效快照未绘制</span> : null}
+          </div>
+
+          <div className="chart-canvas" ref={canvasRef}>
+            <svg
+              className={`portfolio-chart-svg ${trendClass}`}
+              viewBox={`0 0 ${size.width} ${size.height}`}
+              width="100%"
+              height="100%"
+              role="img"
+              aria-label={chartLabel}
+            >
+              <title>{chartLabel}</title>
+              <desc>
+                最小 {min === null ? DASH : formatChartValue(min, config)}，最大{" "}
+                {max === null ? DASH : formatChartValue(max, config)}。
+              </desc>
+              <defs>
+                <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="currentColor" stopOpacity="0.2" />
+                  <stop offset="100%" stopColor="currentColor" stopOpacity="0.02" />
+                </linearGradient>
+              </defs>
+
+              {[0, 1, 2, 3].map((step) => {
+                const value = domainMax - (span * step) / 3;
+                const y = yFor(value);
+                return (
+                  <g key={step} className="chart-gridline">
+                    <line x1={margin.left} x2={size.width - margin.right} y1={y} y2={y} />
+                    <text x={margin.left - 10} y={y} textAnchor="end" dominantBaseline="middle">
+                      {formatChartAxis(value, config)}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {baselineValue !== null ? (
+                <line
+                  className="chart-baseline"
+                  x1={margin.left}
+                  x2={size.width - margin.right}
+                  y1={yFor(baselineValue)}
+                  y2={yFor(baselineValue)}
+                />
+              ) : null}
+
+              {areaPath ? <path d={areaPath} fill={`url(#${gradientId})`} /> : null}
+              {coordinates.length > 1 ? (
+                <path className="chart-line" d={linePath} fill="none" vectorEffect="non-scaling-stroke" />
+              ) : null}
+              {coordinates.map((point, index) =>
+                index === 0 || index === coordinates.length - 1 ? (
+                  <circle
+                    key={`${points[index].snapshot.date}-${index}`}
+                    cx={point.x}
+                    cy={point.y}
+                    r="4"
+                    className="chart-point"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                ) : null
+              )}
+              {xLabelIndexes.map((index) => (
+                <text
+                  key={`x-${index}`}
+                  x={coordinates[index].x}
+                  y={size.height - 10}
+                  textAnchor={index === 0 ? "start" : index === points.length - 1 ? "end" : "middle"}
+                  className="chart-x-label"
+                >
+                  {shortSnapshotDate(points[index].snapshot.date)}
+                </text>
+              ))}
+            </svg>
+          </div>
+        </>
+      ) : (
+        <p className="hint chart-empty">
+          {ordered.length === 0
+            ? "暂无账户快照，暂无可绘制曲线"
+            : "该曲线暂无有效数值，缺失或非有限值已跳过"}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function AIWakeupCard({
+  wakeup,
+  review,
+}: {
+  wakeup: AIWakeup | null;
+  review: AIReviewRun | null;
+}) {
+  return (
+    <div className="card ai-wakeup-card">
+      <div className="card-heading-row">
+        <h2>AI 唤醒状态</h2>
+        <span className="hint">仅展示后端调度与复盘记录，不包含原始 AI JSON</span>
+      </div>
+      <div className="wakeup-grid">
+        <section aria-label="下次 AI 唤醒">
+          <h3>下次唤醒</h3>
+          {wakeup === null ? (
+            <p className="hint wakeup-empty">暂无唤醒计划</p>
+          ) : (
+            <div className="wakeup-details">
+              <div className="wakeup-primary">
+                <span className={`badge ${wakeupBadgeClass(wakeup.status)}`}>
+                  {trRunStatus(wakeup.status)}
+                </span>
+                <strong>{formatBeijingTime(wakeup.scheduled_at)}</strong>
+                <span className="hint">北京时间</span>
+              </div>
+              <dl className="detail-list">
+                <div>
+                  <dt>来源</dt>
+                  <dd>{trWakeupSource(wakeup.source)}</dd>
+                </div>
+                {wakeup.reason?.trim() ? (
+                  <div>
+                    <dt>计划原因</dt>
+                    <dd className="detail-text">{wakeup.reason}</dd>
+                  </div>
+                ) : null}
+                {wakeup.last_error?.trim() ? (
+                  <div>
+                    <dt>最近错误</dt>
+                    <dd className="detail-error">{wakeup.last_error}</dd>
+                  </div>
+                ) : null}
+                {wakeup.completed_at?.trim() ? (
+                  <div>
+                    <dt>完成时间</dt>
+                    <dd>{formatBeijingTime(wakeup.completed_at)}</dd>
+                  </div>
+                ) : null}
+              </dl>
+            </div>
+          )}
+        </section>
+
+        <section aria-label="最近一次 AI 唤醒复盘">
+          <h3>最近一次唤醒复盘</h3>
+          {review === null ? (
+            <p className="hint wakeup-empty">暂无 AI 唤醒复盘记录</p>
+          ) : (
+            <div className="wakeup-details">
+              <div className="wakeup-primary">
+                <span className={`badge ${wakeupBadgeClass(review.status)}`}>
+                  {trRunStatus(review.status)}
+                </span>
+                <strong>{formatBeijingTime(review.run_at)}</strong>
+                <span className="hint">北京时间</span>
+              </div>
+              <dl className="detail-list">
+                <div>
+                  <dt>触发方式</dt>
+                  <dd>{trWakeupSource(review.trigger)}</dd>
+                </div>
+                {review.next_review_at?.trim() ? (
+                  <div>
+                    <dt>复盘建议下次时间</dt>
+                    <dd>{formatBeijingTime(review.next_review_at)}</dd>
+                  </div>
+                ) : null}
+                {review.error?.trim() ? (
+                  <div>
+                    <dt>复盘错误</dt>
+                    <dd className="detail-error">{review.error}</dd>
+                  </div>
+                ) : null}
+              </dl>
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function sortSnapshots(snapshots: AccountSnapshot[]): AccountSnapshot[] {
+  return snapshots
+    .filter(
+      (snapshot) =>
+        typeof snapshot.date === "string" &&
+        /^\d{4}-\d{2}-\d{2}/.test(snapshot.date) &&
+        Number.isFinite(Date.parse(snapshot.date))
+    )
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function shortSnapshotDate(date: string): string {
+  return `${date.slice(5, 7)}/${date.slice(8, 10)}`;
+}
+
+function formatChartValue(value: number | null, config: ChartConfig): string {
+  const finite = finiteNumber(value);
+  if (config.kind === "drawdown") return fmtPctFraction(finite, false);
+  if (config.kind === "pnl") return fmtSignedMoney(finite);
+  return fmtMoney(finite);
+}
+
+function formatChartAxis(value: number, config: ChartConfig): string {
+  if (config.kind === "drawdown") return fmtPctFraction(value, false);
+  const absolute = Math.abs(value);
+  if (absolute >= 100_000_000) {
+    const sign = value < 0 ? "-" : config.kind === "pnl" && value > 0 ? "+" : "";
+    return `${sign}¥${fmtNum(absolute / 100_000_000, 2)}亿`;
+  }
+  if (absolute >= 10_000) {
+    const sign = value < 0 ? "-" : config.kind === "pnl" && value > 0 ? "+" : "";
+    return `${sign}¥${fmtNum(absolute / 10_000, 1)}万`;
+  }
+  return formatChartValue(value, config);
+}
+
+function formatBeijingTime(value: string | null | undefined): string {
+  if (!value?.trim()) return DASH;
+  let normalized = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(normalized)) {
+    normalized = `${normalized}T00:00:00+08:00`;
+  } else if (!/(?:Z|[+-]\d{2}:\d{2})$/i.test(normalized)) {
+    // SQLite 的无时区时间按 UTC 存储；显式转换为北京时间。
+    normalized = `${normalized}Z`;
+  }
+  const date = new Date(normalized);
+  if (!Number.isFinite(date.getTime())) return DASH;
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+}
+
+function trRunStatus(status: string): string {
+  switch (status) {
+    case "pending":
+      return "等待执行";
+    case "running":
+      return "执行中";
+    case "done":
+    case "completed":
+    case "ok":
+      return "已完成";
+    case "failed":
+      return "失败";
+    case "cancelled":
+      return "已取消";
+    default:
+      return status || DASH;
+  }
+}
+
+function trWakeupSource(source: string): string {
+  switch (source) {
+    case "daily_review":
+      return "盘后复盘";
+    case "ai_wakeup":
+    case "wakeup":
+      return "AI 唤醒";
+    case "retry":
+    case "fallback":
+      return "重试 / 兜底计划";
+    case "morning":
+      return "晨间流程";
+    case "manual":
+      return "手动触发";
+    default:
+      return source || DASH;
+  }
+}
+
+function wakeupBadgeClass(status: string): string {
+  if (status === "failed") return "badge-failed";
+  if (status === "running") return "badge-pending";
+  if (["done", "completed", "ok"].includes(status)) return "badge-ok";
+  return "badge-neutral";
 }

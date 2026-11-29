@@ -180,20 +180,55 @@ export interface Position {
   industry: string;
   shares: number;
   avg_cost: number;
+  cost_amount: number;
   latest_price: number | null;
   price_date: string | null;
   market_value: number;
   unrealized_pnl: number;
+  /** 小数比例；成本为零时为 null */
+  unrealized_pct: number | null;
   /** 小数比例 */
   weight: number;
+  last_buy_date: string | null;
+  last_buy_price: number | null;
+  last_buy_reason: string | null;
+  last_buy_order_id: number | null;
   /** 最近一次 AI 持仓判断；从未复盘过则为 null */
   ai_advice: PositionAdvice | null;
+}
+
+export interface AIWakeup {
+  id: number;
+  scheduled_at: string;
+  status: string;
+  source: string;
+  reason: string | null;
+  last_error: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface AIReviewRun {
+  id: number;
+  wakeup_id: number;
+  run_at: string;
+  trigger: string;
+  input_json: string;
+  input_sha256: string;
+  raw_output: string | null;
+  output_sha256: string | null;
+  status: string;
+  error: string | null;
+  next_review_at: string | null;
+  created_at: string;
 }
 
 export interface AccountResponse {
   account: AccountInfo;
   snapshots: AccountSnapshot[];
   positions: Position[];
+  next_ai_wakeup: AIWakeup | null;
+  latest_ai_review: AIReviewRun | null;
 }
 
 export const getAccount = () => get<AccountResponse>("/api/account");
