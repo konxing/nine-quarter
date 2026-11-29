@@ -42,6 +42,19 @@ def _status(root, **kw):
     return st
 
 
+class TestLogFont:
+    def test_log_uses_same_chinese_capable_font_as_ui(self, app):
+        from launcher.app import FONT
+
+        configured = str(app.log_text.cget("font"))
+        assert configured.startswith(f"{{{FONT}}}")
+
+    def test_chinese_log_text_survives_roundtrip(self, app):
+        app.log("项目目录：E:\\nine-quarter")
+        app._pump()
+        assert "项目目录：E:\\nine-quarter" in app.log_text.get("1.0", "end")
+
+
 class TestWizard:
     def test_lands_on_first_incomplete_step(self, app, tmp_path):
         """环境与数据都就绪、只差 AI 时，引导应直接停在 AI 配置这一步。"""

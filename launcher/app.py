@@ -25,7 +25,7 @@ OK = "#22c55e"
 WARN = "#f59e0b"
 BAD = "#ef4444"
 FONT = "Microsoft YaHei UI"
-MONO = "Consolas"
+LOG_FONT = FONT  # Consolas lacks CJK glyphs and renders Chinese log lines as boxes.
 
 
 class App(tk.Tk):
@@ -94,7 +94,7 @@ class App(tk.Tk):
         self._button(bar, "清空", lambda: self.log_text.delete("1.0", "end"),
                      width=6).pack(side="right")
         self.log_text = tk.Text(logcard, bg="#0b121c", fg="#c9d6e6", bd=0,
-                                font=(MONO, 9), wrap="word", height=10,
+                                font=(LOG_FONT, 9), wrap="word", height=10,
                                 insertbackground=TEXT, padx=12, pady=10)
         self.log_text.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         self.log_text.configure(state="disabled")
