@@ -138,6 +138,57 @@ def test_no_remaining_position_room_keeps_order_pending(conn):
     assert status(conn, order_id) == "pending"
 
 
+def test_nested_transaction_outer_rollback_discards_inner_savepoints(conn):
+    """嵌套 transaction() 使用 SAVEPOINT：最外层回滚必须丢弃内层已“释放”的写入。"""
+    from backend.db import transaction
+    with pytest.raises(RuntimeError, match="outer boom"):
+        with transaction(conn):
+            conn.execute(
+                "INSERT INTO app_settings(key,value,updated_at) "
+                "VALUES ('outer','1','now')")
+            with transaction(conn):
+                conn.execute(
+                    "INSERT INTO app_settings(key,value,updated_at) "
+                    "VALUES ('inner','1','now')")
+            raise RuntimeError("outer boom")
+    assert conn.execute("SELECT COUNT(*) FROM app_settings").fetchone()[0] == 0
+
+
+def test_nested_transaction_inner_failure_keeps_outer_work(conn):
+    """内层 SAVEPOINT 失败只回滚内层，外层工作仍由最外层统一提交。"""
+    from backend.db import transaction
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO app_settings(key,value,updated_at) "
+            "VALUES ('outer','1','now')")
+        with pytest.raises(RuntimeError, match="inner boom"):
+            with transaction(conn):
+                conn.execute(
+                    "INSERT INTO app_settings(key,value,updated_at) "
+                    "VALUES ('inner','1','now')")
+                raise RuntimeError("inner boom")
+    keys = [r[0] for r in conn.execute("SELECT key FROM app_settings ORDER BY key")]
+    assert keys == ["outer"]
+
+
+def test_nested_broker_fills_follow_caller_rollback(conn):
+    """broker 的逐单 transaction() 在调用方事务内不得提前提交。"""
+    from backend.db import transaction
+    order_id = buy_order(conn)
+    cash_before = get_account(conn)["cash"]
+    with pytest.raises(RuntimeError, match="调用方放弃"):
+        with transaction(conn):
+            process_pending_orders(conn, "2026-11-10",
+                                   {"sh.600000": bar()},
+                                   price_source="realtime_snapshot")
+            assert conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1
+            raise RuntimeError("调用方放弃")
+    assert conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 0
+    assert get_account(conn)["cash"] == cash_before
+    assert conn.execute("SELECT COUNT(*) FROM position_lots").fetchone()[0] == 0
+    assert status(conn, order_id) == "pending"
+
+
 def test_two_connections_claim_one_order_and_fill_only_once(tmp_path):
     db = tmp_path / "nine-quarter.db"
     setup = connect(db)

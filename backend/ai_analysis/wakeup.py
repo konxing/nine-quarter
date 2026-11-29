@@ -7,8 +7,15 @@
 - 喂给 AI 的只有真实账户/持仓/成交/候选数据与真实实时行情；拿不到行情就标记
   不可用，绝不伪造价格。实时行情没有原生日志时间，抓取成功后立即记录
   Asia/Shanghai 的 aware 时间。
-- 执行行情在决策之后重新抓取，并统一盖章为最后一次抓取完成后的同一
-  aware 时间戳，从而满足 broker 的同日 ``trade_at > decision_at`` 守卫。
+- 执行行情在决策之后重新抓取，并以同一快照的最新价作为成交价（日开盘价仅作
+  provenance 保留），统一盖章为最后一次抓取完成后的同一 aware 时间戳，从而满足
+  broker 的同日 ``trade_at > decision_at`` 守卫，且涨跌停检查与成交价同源。
+- 一次唤醒的订单创建、撮合成交、审计记录与下次唤醒写入属于同一个 SQLite
+  事务；任何失败整体回滚，随后在独立事务中写入 failed run 与新的 retry 唤醒。
+- 失败唤醒标记为终态 ``failed``，绝不以同一唤醒 ID 重试；重试使用新唤醒
+  （source=``retry``）。AI 未配置时不生成重试链。
+- ``input_json`` 精确等于喂给 AI 的文本；决策时点/兜底标记/被拒动作等审计信息
+  单独写入输出侧的 ``audit`` 对象，不在 AI 调用后改写 payload。
 """
 from __future__ import annotations
 
@@ -34,7 +41,7 @@ from ..runtime.jobs import (
     ensure_job_owner,
     finish_job,
 )
-from ..runtime.provenance import canonical_json, sha256_json
+from ..runtime.provenance import canonical_json
 from ..simulation.account import eligible_shares, get_account, get_positions
 from ..simulation.broker import create_order, process_pending_orders
 from ..simulation.planning import plan_buy, plan_sell
@@ -301,21 +308,23 @@ def _num(value) -> float | None:
 
 
 def _normalize_quote(raw) -> dict | None:
-    """结构化真实盘口；缺少关键字段即视为不可用，绝不补齐价格。"""
+    """结构化真实盘口；latest/high/low/preclose 缺一即不可用，绝不补齐价格。
+
+    ``open`` 只用于展示/溯源：缺失时保留 None，不用最新价冒充开盘价。
+    """
     if not isinstance(raw, dict):
         return None
     latest = _num(raw.get("latest"))
     preclose = _num(raw.get("preclose"))
-    if latest is None or preclose is None or latest <= 0 or preclose <= 0:
-        return None
     high = _num(raw.get("high"))
     low = _num(raw.get("low"))
+    if (latest is None or preclose is None or high is None or low is None
+            or latest <= 0 or preclose <= 0 or high <= 0 or low <= 0):
+        return None
     open_ = _num(raw.get("open"))
     return {
-        "latest": latest, "open": open_ if open_ is not None else latest,
-        "preclose": preclose,
-        "high": high if high is not None else latest,
-        "low": low if low is not None else latest,
+        "latest": latest, "open": open_ if open_ is not None and open_ > 0 else None,
+        "preclose": preclose, "high": high, "low": low,
     }
 
 
@@ -462,16 +471,23 @@ def _build_input(conn, cfg: Settings, wakeup_id: int, client,
 # ---------------------------------------------------------------- execution quotes
 
 def _bar_from_quote(conn, code: str, quote: dict | None, today: str) -> dict | None:
+    """把决策后的实时快照转成执行 bar：成交价 = 快照最新价。
+
+    broker 以 ``bar["open"]`` 成交，因此这里必须放决策后的 ``latest``；当日的
+    真实开盘价不参与撮合，仅以 ``snapshot_open`` 保留用于溯源展示。
+    """
     normalized = _normalize_quote(quote)
     if normalized is None:
         return None
     if normalized["high"] <= normalized["low"]:
         return None
+    latest = normalized["latest"]
     return {
-        "open": normalized["open"], "high": normalized["high"],
-        "low": normalized["low"], "close": normalized["latest"],
+        "open": latest, "high": normalized["high"],
+        "low": normalized["low"], "close": latest,
         "preclose": normalized["preclose"], "volume": 1,
         "trade_status": 1, "is_st": int(_is_st(conn, code, today)),
+        "snapshot_open": normalized["open"],
     }
 
 
@@ -504,18 +520,31 @@ def _finish_leased(conn, job_name, biz_date, owner, status, message=""):
         log.warning("唤醒任务结束时租约已丢失，不覆盖新执行者：%s", exc)
 
 
+def _audit_output(raw, audit: dict) -> str:
+    """把 AI 原始输出与决策审计分开保存：output 原样保留，audit 单独成区。"""
+    return canonical_json({"audit": dict(audit), "output": raw})
+
+
+def _run_input_json(payload) -> str:
+    """喂给 AI 的输入文本：调用方直接给已发送字符串时逐字节保留。"""
+    return payload if isinstance(payload, str) else canonical_json(payload)
+
+
 def _write_run_row(conn, wakeup_id: int, run_at: str, trigger: str,
-                   payload: dict, raw, status: str, error: str,
+                   payload, raw_output, status: str, error: str,
                    next_review_at: str) -> int:
-    input_json = canonical_json(payload)
-    raw_output = raw if isinstance(raw, str) else canonical_json(raw)
+    """写入不可变复盘记录；input 精确对应 AI 收到的文本，hash 同源。"""
+    input_json = _run_input_json(payload)
+    output_json = (raw_output if isinstance(raw_output, str)
+                   else canonical_json(raw_output))
     cur = conn.execute(
         "INSERT INTO ai_review_runs(wakeup_id,run_at,trigger,input_json,"
         "input_sha256,raw_output,output_sha256,status,error,next_review_at,"
         "created_at) VALUES (?,?,?,?,?,?,?,?,?,?,datetime('now'))",
-        (wakeup_id, run_at, trigger, input_json, sha256_json(payload),
-         raw_output,
-         hashlib.sha256(raw_output.encode("utf-8")).hexdigest(), status,
+        (wakeup_id, run_at, trigger, input_json,
+         hashlib.sha256(input_json.encode("utf-8")).hexdigest(),
+         output_json,
+         hashlib.sha256(output_json.encode("utf-8")).hexdigest(), status,
          error[:2000], next_review_at))
     return int(cur.lastrowid)
 
@@ -533,27 +562,53 @@ def _cost_kwargs(cfg: Settings) -> dict:
 
 
 def _record_failure(conn, cfg: Settings, wakeup_id: int, job_name: str,
-                    biz_date: str, owner: str, payload: dict | None, raw,
-                    error: str) -> dict:
-    """失败：一条 failed run + 同一唤醒 30 分钟后重试，绝不生成订单。"""
+                    biz_date: str, owner: str, payload, raw,
+                    error: str, schedule_retry: bool = True) -> dict:
+    """失败：failed run + 终态 failed 唤醒；重试用**新的**唤醒，绝不复用本 ID。
+
+    ``schedule_retry`` 为 False（AI 未配置）时不生成重试唤醒，避免无限失败链。
+    """
     attempted = _now()
     attempted_iso = _iso(attempted)
-    retry_at = _defer_to_next_open(
-        conn, attempted + dt.timedelta(minutes=cfg.wakeup_retry_minutes),
-        cfg.wakeup_open_time)
+    retry_wakeup_id = None
+    retry_iso = ""
+    audit = {
+        "wakeup_id": wakeup_id,
+        "status": "failed",
+        "error": error[:500],
+        "next_review_fallback": None,
+        "rejected_actions": [],
+    }
     try:
         with transaction(conn):
+            status_row = conn.execute(
+                "SELECT status FROM ai_wakeups WHERE id=?", (wakeup_id,)
+            ).fetchone()
+            if status_row is None or status_row["status"] != "running":
+                raise _AbortRun("唤醒已结束")
             if _run_exists(conn, wakeup_id):
                 raise _AbortRun("该唤醒已有复盘记录")
             run_id = _write_run_row(
                 conn, wakeup_id, attempted_iso, "wakeup", payload or {},
-                raw if raw is not None else "", "failed", error, "")
+                _audit_output(raw if raw is not None else "", audit),
+                "failed", error, "")
             cur = conn.execute(
-                "UPDATE ai_wakeups SET scheduled_at=?, status='pending', "
-                "last_error=?, completed_at='' WHERE id=? AND status='running'",
-                (_iso(retry_at), error[:1000], wakeup_id))
+                "UPDATE ai_wakeups SET status='failed', last_error=?, "
+                "completed_at=? WHERE id=? AND status='running'",
+                (error[:1000], attempted_iso, wakeup_id))
             if cur.rowcount != 1:
                 raise _AbortRun("唤醒状态已被其他执行者改变")
+            if schedule_retry:
+                retry_at = _defer_to_next_open(
+                    conn,
+                    attempted + dt.timedelta(minutes=cfg.wakeup_retry_minutes),
+                    cfg.wakeup_open_time)
+                retry_wakeup_id = schedule_wakeup(
+                    conn, retry_at, "retry", f"唤醒 #{wakeup_id} 失败重试",
+                    commit=False, open_time=cfg.wakeup_open_time)
+                retry_iso = conn.execute(
+                    "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
+                    (retry_wakeup_id,)).fetchone()["scheduled_at"]
     except _AbortRun:
         _finish_leased(conn, job_name, biz_date, owner, "skipped", "重复唤醒")
         return {"status": "skipped", "wakeup_id": wakeup_id,
@@ -561,7 +616,8 @@ def _record_failure(conn, cfg: Settings, wakeup_id: int, job_name: str,
     _finish_leased(conn, job_name, biz_date, owner, "failed", error[:500])
     log.warning("AI 唤醒 %s 失败：%s", wakeup_id, error)
     return {"status": "failed", "wakeup_id": wakeup_id, "run_id": run_id,
-            "error": error, "retry_at": _iso(retry_at), "orders": 0}
+            "error": error, "retry_at": retry_iso,
+            "retry_wakeup_id": retry_wakeup_id, "orders": 0}
 
 
 def _record_projection(conn, wakeup_id: int, today: str, actions: list[dict],
@@ -638,13 +694,14 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
 
         if client is None:
             return _record_failure(conn, cfg, wakeup_id, job_name, biz_date,
-                                   owner, {}, "", "AI 未配置，无法唤醒")
+                                   owner, {}, "", "AI 未配置，无法唤醒",
+                                   schedule_retry=False)
 
         try:
             payload, candidate_codes, held_map = _build_input(
                 conn, cfg, wakeup_id, client, today)
-            raw = client.chat_json(
-                WAKEUP_SYSTEM, json.dumps(payload, ensure_ascii=False), retries=1)
+            user_input = canonical_json(payload)  # 与 input_json 逐字节一致
+            raw = client.chat_json(WAKEUP_SYSTEM, user_input, retries=1)
         except (AIError, ValueError, OSError) as exc:
             return _record_failure(conn, cfg, wakeup_id, job_name, biz_date,
                                    owner, locals().get("payload"), "",
@@ -676,12 +733,7 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
             min_after_minutes=cfg.wakeup_min_after_minutes,
             max_after_days=cfg.wakeup_max_after_days,
             default_minutes=cfg.wakeup_default_minutes)
-        next_iso = _iso(scheduled_at)
-        payload["provenance"].update({
-            "decision_at": decision_iso,
-            "next_review_fallback": fallback,
-            "rejected_actions": rejected,
-        })
+        next_iso = ""
 
         execution_codes = sorted({
             a["code"] for a in feasible if a["action"] in ("buy", "sell", "reduce")}
@@ -708,55 +760,16 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
             name_map.setdefault(cand["code"], cand.get("name", ""))
 
         order_ids: list[int] = []
-        with transaction(conn):
-            for action in feasible:
-                code = action["code"]
-                if code not in bars:
-                    continue
-                if action["action"] == "buy":
-                    held_value = (positions.get(code, {}).get("shares", 0)
-                                  * bars[code]["open"])
-                    plan = plan_buy(
-                        {"code": code, "name": name_map.get(code, ""),
-                         "suggested_weight": action["weight"],
-                         "ref_price": bars[code]["open"],
-                         "reason": action["reason"]},
-                        equity, cash, cfg.max_position_weight,
-                        held_value=held_value)
-                    if plan is None:
-                        rejected.append(f"{code} buy：无法生成买入计划")
-                        continue
-                    order_ids.append(create_order(
-                        conn, today, code, plan["name"], "buy",
-                        plan["target_weight"], plan["planned_shares"],
-                        plan["ref_price"], plan["reason"], commit=False,
-                        decision_at=decision_iso))
-                elif action["action"] in ("sell", "reduce"):
-                    held = positions.get(code)
-                    if held is None:
-                        rejected.append(f"{code} {action['action']}：当前无持仓")
-                        continue
-                    plan = plan_sell(code, name_map.get(code, ""),
-                                     action["action"], held["shares"],
-                                     action["reason"])
-                    if plan is None:
-                        rejected.append(f"{code} {action['action']}：无法生成卖出计划")
-                        continue
-                    order_ids.append(create_order(
-                        conn, today, code, plan["name"], "sell", 0.0,
-                        plan["planned_shares"], bars[code]["open"],
-                        plan["reason"], commit=False, decision_at=decision_iso))
-
-        events = process_pending_orders(
-            conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
-            price_source="realtime_snapshot",
-            max_position_weight=cfg.max_position_weight)
-
-        error_note = "；".join(rejected)[:2000]
+        events: list[dict] = []
         run_id = None
+        error_note = ""
         try:
-            ensure_job_owner(conn, job_name, biz_date, owner)
+            # 订单创建、撮合成交、审计记录、唤醒完成与下次唤醒属于同一个事务：
+            # 任何一步失败都整体回滚（不留下无审计的成交），随后由外层异常处理
+            # 在独立事务中写入 failed run 与新的 retry 唤醒。
             with transaction(conn):
+                # 事务内再次确认租约、唤醒状态与一次性约束（durable checks）
+                ensure_job_owner(conn, job_name, biz_date, owner)
                 status_row = conn.execute(
                     "SELECT status FROM ai_wakeups WHERE id=?",
                     (wakeup_id,)).fetchone()
@@ -764,6 +777,51 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                     raise _AbortRun("唤醒已结束")
                 if _run_exists(conn, wakeup_id):
                     raise _AbortRun("该唤醒已有复盘记录")
+
+                for action in feasible:
+                    code = action["code"]
+                    if code not in bars:
+                        continue
+                    if action["action"] == "buy":
+                        held_value = (positions.get(code, {}).get("shares", 0)
+                                      * bars[code]["open"])
+                        plan = plan_buy(
+                            {"code": code, "name": name_map.get(code, ""),
+                             "suggested_weight": action["weight"],
+                             "ref_price": bars[code]["open"],
+                             "reason": action["reason"]},
+                            equity, cash, cfg.max_position_weight,
+                            held_value=held_value)
+                        if plan is None:
+                            rejected.append(f"{code} buy：无法生成买入计划")
+                            continue
+                        order_ids.append(create_order(
+                            conn, today, code, plan["name"], "buy",
+                            plan["target_weight"], plan["planned_shares"],
+                            plan["ref_price"], plan["reason"], commit=False,
+                            decision_at=decision_iso))
+                    elif action["action"] in ("sell", "reduce"):
+                        held = positions.get(code)
+                        if held is None:
+                            rejected.append(f"{code} {action['action']}：当前无持仓")
+                            continue
+                        plan = plan_sell(code, name_map.get(code, ""),
+                                         action["action"], held["shares"],
+                                         action["reason"])
+                        if plan is None:
+                            rejected.append(f"{code} {action['action']}：无法生成卖出计划")
+                            continue
+                        order_ids.append(create_order(
+                            conn, today, code, plan["name"], "sell", 0.0,
+                            plan["planned_shares"], bars[code]["open"],
+                            plan["reason"], commit=False, decision_at=decision_iso))
+
+                events = process_pending_orders(
+                    conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
+                    price_source="realtime_snapshot",
+                    max_position_weight=cfg.max_position_weight)
+
+                error_note = "；".join(rejected)[:2000]
                 next_source = "fallback" if fallback else "wakeup"
                 next_reason = ("唤醒未给出有效下次时间，60 分钟兜底"
                                if fallback else f"AI 唤醒 #{wakeup_id} 安排下次复盘")
@@ -774,9 +832,19 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                     "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
                     (next_id,)).fetchone()["scheduled_at"]
                 next_iso = actual_next
+                audit = {
+                    "wakeup_id": wakeup_id,
+                    "decision_at": decision_iso,
+                    "quote_at": quote_at,
+                    "next_review_fallback": fallback,
+                    "rejected_actions": list(rejected),
+                    "prompt_version": WAKEUP_PROMPT_VERSION,
+                    "model": getattr(client, "model", ""),
+                }
                 run_id = _write_run_row(
                     conn, wakeup_id, decision_iso, wake["source"] or "wakeup",
-                    payload, raw, "ok", error_note, actual_next)
+                    user_input, _audit_output(raw, audit), "ok", error_note,
+                    actual_next)
                 _record_projection(conn, wakeup_id, today, feasible, name_map,
                                    price_map)
                 completed_at = _iso(_now())

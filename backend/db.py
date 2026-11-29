@@ -4,11 +4,21 @@
 """
 from __future__ import annotations
 
+import itertools
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
 from .migrations import SCHEMA_VERSION, V3_SCHEMA, V4_SCHEMA, V5_SCHEMA, migrate_database
+
+_SAVEPOINT_SEQ = itertools.count(1)
+_SAVEPOINT_LOCK = threading.Lock()
+
+
+def _next_savepoint() -> str:
+    with _SAVEPOINT_LOCK:
+        return f"sp_{next(_SAVEPOINT_SEQ)}"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stocks (
@@ -294,7 +304,25 @@ def init_db(db_path: Path | str) -> None:
 
 @contextmanager
 def transaction(conn: sqlite3.Connection):
-    """事务上下文：异常自动回滚。"""
+    """事务上下文：异常自动回滚；支持嵌套。
+
+    最外层事务拥有 commit/rollback；已在事务中时使用 SAVEPOINT/RELEASE，
+    因此内层（如 broker 的逐单撮合）不会提前提交外层尚未完成的写入。
+    """
+    if conn.in_transaction:
+        name = _next_savepoint()
+        conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield conn
+        except BaseException:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+            conn.execute(f"RELEASE SAVEPOINT {name}")
+            raise
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {name}")
+        return
+    # 显式开启写事务：即使外层先只读、随后进入内层事务，也不会被内层提前提交。
+    conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
         conn.commit()

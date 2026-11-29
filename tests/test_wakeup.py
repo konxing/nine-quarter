@@ -18,7 +18,7 @@ from backend.config import Settings
 from backend.db import SCHEMA, connect
 from backend.review.review_pipeline import run_review
 from backend.runtime.jobs import acquire_job
-from backend.simulation.account import ensure_account, record_buy
+from backend.simulation.account import ensure_account, get_account, record_buy
 from backend.simulation.rules import trade_costs
 from backend.runtime.provenance import canonical_json, sha256_json
 
@@ -42,7 +42,7 @@ def conn():
         ("2026-11-26", 1), ("2026-11-27", 1), ("2026-11-28", 0),
         ("2026-11-29", 0), ("2026-11-30", 1), ("2026-12-01", 1),
         ("2026-12-02", 1), ("2026-12-03", 1), ("2026-12-04", 1),
-        ("2026-12-07", 1),
+        ("2026-12-05", 0), ("2026-12-06", 0), ("2026-12-07", 1),
     ])
     c.commit()
     yield c
@@ -410,6 +410,103 @@ def test_buy_candidate_executes_at_real_quote_after_decision(
         decision_at + timedelta(minutes=50)
 
 
+def test_fill_price_is_post_decision_latest_not_day_open(conn, cfg, monkeypatch):
+    """B1：执行价必须是决策后快照的最新价，而不是当日开盘价。"""
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1, "reason": "突破"}
+    ], "next_review": _next_review(50)})
+    # 当日开盘 10.10 与决策后最新价 10.80 明显不同。
+    quotes = QuoteFeed({"sh.600000": quote(latest=10.8, open_=10.1,
+                                           high=10.85, low=10.05)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=quotes)
+
+    assert result["status"] == "ok"
+    order = conn.execute("SELECT * FROM orders").fetchone()
+    trade = conn.execute("SELECT * FROM trades").fetchone()
+    assert order["status"] == "filled"
+    assert order["filled_price"] == pytest.approx(10.8)
+    assert trade["price"] == pytest.approx(10.8)
+    assert trade["price_source"] == "realtime_snapshot"
+    assert datetime.fromisoformat(trade["trade_at"]) > \
+        datetime.fromisoformat(order["decision_at"])
+
+
+def test_after_close_wake_fills_at_latest_close(conn, cfg, monkeypatch):
+    """B1：收盘后唤醒同样按决策后最新价（收盘价）成交，不用早盘开盘价。"""
+    seed_screen(conn)
+    evening = datetime(2026, 11, 30, 18, 50, tzinfo=SH)
+    watcher = seed_wake(conn, evening)
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1}],
+        "next_review": _next_review(60)})
+    quotes = QuoteFeed({"sh.600000": quote(latest=10.9, open_=10.1,
+                                           high=10.95, low=10.05)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(start=evening), quotes=quotes)
+
+    assert result["status"] == "ok"
+    order = conn.execute("SELECT * FROM orders").fetchone()
+    assert order["filled_price"] == pytest.approx(10.9)
+
+
+def test_limit_checks_use_post_decision_latest_not_open(conn, cfg, monkeypatch):
+    """B1：涨跌停/可成交判定必须用决策后最新价：开盘未涨停但现已涨停不可成交。"""
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1}],
+        "next_review": _next_review(50)})
+    # 开盘 10.10 低于涨停价 11.00，但决策后最新价已到 11.00（涨停）。
+    quotes = QuoteFeed({"sh.600000": quote(latest=11.0, open_=10.1,
+                                           high=11.0, low=10.05,
+                                           preclose=10.0)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=quotes)
+
+    assert result["status"] == "ok"
+    assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 0
+    order = conn.execute("SELECT * FROM orders").fetchone()
+    assert order["status"] != "filled"
+    attempt = conn.execute("SELECT * FROM order_attempts").fetchone()
+    assert attempt is not None and "涨停" in attempt["reason"]
+
+
+def test_execution_bar_uses_latest_as_fill_price_and_keeps_snapshot_open(conn):
+    """B1：执行 bar 的成交价字段是 latest；日开盘价仅作 provenance 保留。"""
+    from backend.ai_analysis.wakeup import _bar_from_quote
+    bar = _bar_from_quote(conn, "sh.600000",
+                          quote(latest=10.8, open_=10.1), "2026-11-30")
+    assert bar["open"] == pytest.approx(10.8)
+    assert bar["close"] == pytest.approx(10.8)
+    assert bar["preclose"] == pytest.approx(10.0)
+    assert bar["snapshot_open"] == pytest.approx(10.1)
+    # 真实 latest/high/low/preclose 缺一不可，绝不合成
+    assert _bar_from_quote(conn, "sh.600000",
+                           {"latest": 10.8, "preclose": 10.0}, "2026-11-30") is None
+    assert _bar_from_quote(
+        conn, "sh.600000",
+        {"latest": 10.8, "preclose": 10.0, "low": 10.0}, "2026-11-30") is None
+
+
+def test_missing_execution_ohlc_fails_run_without_synthesis(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1}],
+        "next_review": _next_review(50)})
+    quotes = QuoteFeed({"sh.600000": {"latest": 10.2, "preclose": 10.0,
+                                      "open": 10.1}})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=quotes)
+    assert result["status"] == "failed"
+    assert "行情" in result["error"]
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 0
+
+
 def test_input_payload_is_real_and_hashes_canonical(conn, cfg, monkeypatch):
     seed_screen(conn, ("sh.600000", "sh.600001"))
     seed_holding(conn, "sh.600001")
@@ -433,6 +530,42 @@ def test_input_payload_is_real_and_hashes_canonical(conn, cfg, monkeypatch):
     assert set(payload["allowed_codes"]["candidates"]) == {"sh.600000", "sh.600001"}
     assert set(payload["allowed_codes"]["held"]) == {"sh.600001"}
     assert canonical_json(payload) == run["input_json"]
+
+
+def test_stored_input_equals_exact_ai_input_and_audit_is_separate(
+        conn, cfg, monkeypatch):
+    """N1：input_json/input_sha256 必须精确对应 AI 收到的内容，决策审计单独保存。"""
+    import hashlib
+    seed_screen(conn)
+    seed_holding(conn, "sh.600001")
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    quotes = QuoteFeed({"sh.600000": quote(), "sh.600001": quote()})
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1},
+        {"code": "sz.999999", "action": "buy", "weight": 0.1},
+    ], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=quotes)
+    assert result["status"] == "ok"
+
+    run = conn.execute("SELECT * FROM ai_review_runs").fetchone()
+    sent = client.calls[0][1]
+    assert run["input_json"] == sent
+    assert run["input_sha256"] == hashlib.sha256(sent.encode("utf-8")).hexdigest()
+    payload = json.loads(sent)
+    # 喂给 AI 的 payload 在调用后未被改写
+    assert "decision_at" not in payload["provenance"]
+    assert "rejected_actions" not in payload["provenance"]
+    assert "next_review_fallback" not in payload["provenance"]
+
+    stored = json.loads(run["raw_output"])
+    assert stored["output"] == client.output
+    audit = stored["audit"]
+    assert audit["wakeup_id"] == watcher
+    assert audit["next_review_fallback"] is False
+    assert any("sz.999999" in item for item in audit["rejected_actions"])
+    assert datetime.fromisoformat(audit["decision_at"]).tzinfo is not None
+    assert run["output_sha256"] == sha256_json(json.loads(run["raw_output"]))
 
 
 def test_input_uses_latest_screen_on_or_before_today(conn, cfg, monkeypatch):
@@ -540,7 +673,7 @@ def test_duplicate_directions_produce_one_order(conn, cfg, monkeypatch):
     assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 1
 
 
-def test_ai_failure_writes_failed_run_and_retries_in_thirty(conn, cfg, monkeypatch):
+def test_ai_failure_writes_failed_run_and_creates_retry_wake(conn, cfg, monkeypatch):
     seed_screen(conn)
     watcher = seed_wake(conn, NOW - timedelta(minutes=1))
     clock = FakeClock()
@@ -551,28 +684,36 @@ def test_ai_failure_writes_failed_run_and_retries_in_thirty(conn, cfg, monkeypat
     assert "接口断开" in result["error"]
     run = conn.execute("SELECT * FROM ai_review_runs").fetchone()
     assert run["status"] == "failed"
+    assert run["wakeup_id"] == watcher
     assert "接口断开" in run["error"]
     assert run["next_review_at"] == ""
     assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
-    assert conn.execute("SELECT COUNT(*) n FROM ai_wakeups").fetchone()["n"] == 1
-    retry = wake_row(conn, watcher)
+
+    failed = wake_row(conn, watcher)
+    assert failed["status"] == "failed"
+    assert "接口断开" in failed["last_error"]
+
+    retry = wake_row(conn, result["retry_wakeup_id"])
+    assert retry["id"] != watcher
     assert retry["status"] == "pending"
-    assert "接口断开" in retry["last_error"]
+    assert retry["source"] == "retry"
     scheduled = datetime.fromisoformat(retry["scheduled_at"])
     attempted = datetime.fromisoformat(run["run_at"])
-    assert scheduled - attempted == timedelta(minutes=30)
+    assert scheduled - attempted == timedelta(minutes=cfg.wakeup_retry_minutes)
 
 
-def test_no_ai_client_fails_without_orders(conn, cfg, monkeypatch):
+def test_no_ai_client_fails_terminal_without_retry_chain(conn, cfg, monkeypatch):
     seed_screen(conn)
     watcher = seed_wake(conn, NOW - timedelta(minutes=1))
     result = run_result(conn, watcher, cfg, None, monkeypatch,
                         clock=FakeClock(), quotes=QuoteFeed({}))
     assert result["status"] == "failed"
     assert "AI 未配置" in result["error"] or "AI未配置" in result["error"]
+    assert result["retry_wakeup_id"] is None
     assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
     assert conn.execute("SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 1
-    assert wake_row(conn, watcher)["status"] == "pending"
+    assert conn.execute("SELECT COUNT(*) n FROM ai_wakeups").fetchone()["n"] == 1
+    assert wake_row(conn, watcher)["status"] == "failed"
 
 
 def test_quote_failure_fails_run_without_orders(conn, cfg, monkeypatch):
@@ -590,10 +731,89 @@ def test_quote_failure_fails_run_without_orders(conn, cfg, monkeypatch):
     assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 0
     run = conn.execute("SELECT * FROM ai_review_runs").fetchone()
     assert run["status"] == "failed"
-    retry = wake_row(conn, watcher)
-    assert retry["status"] == "pending"
+    assert run["wakeup_id"] == watcher
+    failed = wake_row(conn, watcher)
+    assert failed["status"] == "failed"
+    retry = wake_row(conn, result["retry_wakeup_id"])
+    assert retry["status"] == "pending" and retry["source"] == "retry"
     assert datetime.fromisoformat(retry["scheduled_at"]) - \
         datetime.fromisoformat(run["run_at"]) == timedelta(minutes=30)
+
+
+def test_failure_then_due_retry_succeeds_once_without_duplicates(
+        conn, cfg, monkeypatch):
+    """B2：失败唤醒终态失败 -> 新的 retry 唤醒到期成功；只有一条 ok run、一笔成交。"""
+    from backend.ai_analysis.wakeup import due_wakeups
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    first = run_result(conn, watcher, cfg, FakeClient(error=AIError("接口断开")),
+                       monkeypatch, clock=FakeClock(),
+                       quotes=QuoteFeed({"sh.600000": quote()}))
+    assert first["status"] == "failed"
+    retry_id = first["retry_wakeup_id"]
+    retry_row = wake_row(conn, retry_id)
+    retry_at = datetime.fromisoformat(retry_row["scheduled_at"])
+
+    # 冷却期未到：两个唤醒都不该被执行
+    assert [r["id"] for r in due_wakeups(conn, retry_at - timedelta(seconds=1))] == []
+    assert [r["id"] for r in due_wakeups(conn, retry_at)] == [retry_id]
+
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1}],
+        "next_review": _next_review(50)})
+    second = run_result(conn, retry_id, cfg, client, monkeypatch,
+                        clock=FakeClock(start=retry_at + timedelta(seconds=1)),
+                        quotes=QuoteFeed({"sh.600000": quote()}))
+    assert second["status"] == "ok"
+    assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 1
+    runs = conn.execute(
+        "SELECT wakeup_id,status FROM ai_review_runs ORDER BY id").fetchall()
+    assert [(r["wakeup_id"], r["status"]) for r in runs] == [
+        (watcher, "failed"), (retry_id, "ok")]
+    assert wake_row(conn, watcher)["status"] == "failed"
+    assert wake_row(conn, retry_id)["status"] == "completed"
+    # 终态失败的唤醒永不再被调度
+    assert watcher not in [
+        r["id"] for r in due_wakeups(conn, retry_at + timedelta(days=1))]
+
+
+def test_failed_wake_is_terminal_and_never_redecided(conn, cfg, monkeypatch):
+    """B2：失败唤醒不会被同一 wake ID 重新执行，也不会重复写 run。"""
+    from backend.ai_analysis.wakeup import due_wakeups
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    failing = FakeClient(error=AIError("接口断开"))
+    first = run_result(conn, watcher, cfg, failing, monkeypatch,
+                       clock=FakeClock(), quotes=QuoteFeed({}))
+    assert first["status"] == "failed"
+    assert len(failing.calls) == 1
+
+    retry_client = FakeClient({"actions": []})
+    again = run_result(conn, watcher, cfg, retry_client, monkeypatch,
+                       clock=FakeClock(NOW + timedelta(minutes=5)),
+                       quotes=QuoteFeed({}))
+    assert again["status"] == "skipped"
+    assert retry_client.calls == []
+    assert conn.execute("SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 1
+    assert conn.execute("SELECT COUNT(*) n FROM ai_wakeups").fetchone()["n"] == 2
+    # retry 未到期前，调度器找不到可执行唤醒（无 30 分钟死循环）
+    assert [r["id"] for r in due_wakeups(conn, NOW + timedelta(minutes=5))] == []
+
+
+def test_failure_retry_on_non_trading_gap_defers_to_next_open(
+        conn, cfg, monkeypatch):
+    """B2：重试目标落在非交易时段时顺延到下一交易日 09:35。"""
+    friday_late = datetime(2026, 12, 4, 23, 49, tzinfo=SH)
+    seed_screen(conn)
+    watcher = seed_wake(conn, friday_late)
+    result = run_result(conn, watcher, cfg, FakeClient(error=AIError("接口断开")),
+                        monkeypatch, clock=FakeClock(start=friday_late),
+                        quotes=QuoteFeed({}))
+    assert result["status"] == "failed"
+    retry = wake_row(conn, result["retry_wakeup_id"])
+    assert datetime.fromisoformat(retry["scheduled_at"]) == \
+        datetime(2026, 12, 7, 9, 35, tzinfo=SH)
+    assert retry["source"] == "retry"
 
 
 def test_invalid_output_marks_failed_run(conn, cfg, monkeypatch):
@@ -617,14 +837,137 @@ def test_missing_next_review_uses_fallback_and_marks_run(conn, cfg, monkeypatch)
     assert result["status"] == "ok"
     assert result["fallback"] is True
     run = conn.execute("SELECT * FROM ai_review_runs").fetchone()
+    stored = json.loads(run["raw_output"])
+    assert stored["audit"]["next_review_fallback"] is True
+    assert stored["output"]["actions"][0]["code"] == "sh.600000"
+    # 审计信息不再混入喂给 AI 的输入（N1）
     payload = json.loads(run["input_json"])
-    assert payload["provenance"]["next_review_fallback"] is True
+    assert "next_review_fallback" not in payload["provenance"]
+    assert "decision_at" not in payload["provenance"]
     planned = conn.execute(
         "SELECT * FROM ai_wakeups WHERE status='pending'").fetchone()
     decision_at = datetime.fromisoformat(run["run_at"])
     assert datetime.fromisoformat(planned["scheduled_at"]) == \
         decision_at + timedelta(minutes=60)
     assert planned["source"] == "fallback"
+
+
+def _fail_once_on_run_write(monkeypatch):
+    """首次审计写入失败（模拟 fills 之后的审计/DB 故障），随后恢复正常。"""
+    from backend.ai_analysis import wakeup as wakeup_mod
+    original = wakeup_mod._write_run_row
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        if calls["n"] == 0:
+            calls["n"] += 1
+            raise RuntimeError("simulated audit/DB failure after fills")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(wakeup_mod, "_write_run_row", flaky)
+    return calls
+
+
+def test_audit_write_failure_rolls_back_orders_trades_and_retries_once(
+        conn, cfg, monkeypatch):
+    """B3：审计写入失败必须回滚全部订单/成交/账户，只留一条 failed run + retry 唤醒。"""
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    calls = _fail_once_on_run_write(monkeypatch)
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1}],
+        "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(),
+                        quotes=QuoteFeed({"sh.600000": quote()}))
+
+    assert calls["n"] == 1
+    assert result["status"] == "failed"
+    assert "simulated audit" in result["error"]
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) n FROM position_lots").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) n FROM order_attempts").fetchone()["n"] == 0
+    assert get_account(conn)["cash"] == pytest.approx(100000)
+
+    runs = conn.execute(
+        "SELECT wakeup_id,status FROM ai_review_runs").fetchall()
+    assert [(r["wakeup_id"], r["status"]) for r in runs] == [(watcher, "failed")]
+    assert wake_row(conn, watcher)["status"] == "failed"
+    retry = wake_row(conn, result["retry_wakeup_id"])
+    assert retry["status"] == "pending" and retry["source"] == "retry"
+    assert retry["id"] != watcher
+
+
+def test_process_crash_before_commit_leaves_no_fills_and_recovery_decides_once(
+        tmp_path, cfg, monkeypatch):
+    """B3：进程在写审计前崩溃 -> 无未记录成交；租约过期后恢复只再决策一次。"""
+    from backend.ai_analysis import wakeup as wakeup_mod
+    from backend.ai_analysis.wakeup import due_wakeups
+    db = tmp_path / "nine-quarter.db"
+    setup = _file_db(db)
+    seed_screen(setup)
+    watcher = seed_wake(setup, NOW - timedelta(minutes=1))
+    setup.close()
+    cfg.data_dir = tmp_path
+    original = wakeup_mod._write_run_row
+
+    def crash(*args, **kwargs):
+        raise SystemExit("process died before commit")
+
+    monkeypatch.setattr(wakeup_mod, "_write_run_row", crash)
+    monkeypatch.setattr(wakeup_mod, "_now", FakeClock())
+    monkeypatch.setattr(wakeup_mod, "fetch_realtime",
+                        QuoteFeed({"sh.600000": quote()}))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1}],
+        "next_review": _next_review(50)})
+    worker = connect(db)
+    with pytest.raises(SystemExit):
+        wakeup_mod.run_wakeup(worker, cfg, watcher, client)
+    worker.close()  # 模拟进程终止：未提交的事务随连接回滚
+
+    check = connect(db)
+    try:
+        assert check.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+        assert check.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 0
+        assert check.execute(
+            "SELECT COUNT(*) n FROM ai_review_runs").fetchone()["n"] == 0
+        assert check.execute(
+            "SELECT status FROM ai_wakeups WHERE id=?", (watcher,)).fetchone()[0] \
+            == "running"
+        # 活跃租约期间不重复调度
+        now_utc = datetime.now(timezone.utc)
+        assert watcher not in [r["id"] for r in due_wakeups(check, now_utc)]
+
+        # 租约过期 -> 崩溃遗留的 running 唤醒可被恢复执行
+        check.execute(
+            "UPDATE job_runs SET lease_until=? WHERE job_name=?",
+            ((now_utc - timedelta(minutes=1)).isoformat(),
+             f"ai-wakeup:{watcher}"))
+        check.commit()
+        assert watcher in [r["id"] for r in due_wakeups(check, now_utc)]
+
+        monkeypatch.setattr(wakeup_mod, "_write_run_row", original)
+        monkeypatch.setattr(wakeup_mod, "_now", FakeClock(NOW + timedelta(minutes=1)))
+        recovered = wakeup_mod.run_wakeup(check, cfg, watcher, client)
+        assert recovered["status"] == "ok"
+        assert check.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 1
+        assert check.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 1
+        runs = check.execute(
+            "SELECT wakeup_id,status FROM ai_review_runs").fetchall()
+        assert [(r["wakeup_id"], r["status"]) for r in runs] == [(watcher, "ok")]
+        assert check.execute(
+            "SELECT status FROM ai_wakeups WHERE id=?", (watcher,)).fetchone()[0] \
+            == "completed"
+        # 崩溃那次的决策从未落库，恢复成功后再执行不会重复决策
+        assert len(client.calls) == 2
+        again = wakeup_mod.run_wakeup(check, cfg, watcher, client)
+        assert again["status"] == "skipped"
+        assert len(client.calls) == 2
+        assert check.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 1
+    finally:
+        check.close()
 
 
 def test_scheduler_style_due_run_executes_once(conn, cfg, monkeypatch):
