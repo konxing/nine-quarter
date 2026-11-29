@@ -1,7 +1,12 @@
 """增量构建协调器测试：只使用临时文件与假命令，不执行真实构建。"""
 from __future__ import annotations
 
+import builtins
+import importlib.util
 import json
+import os
+import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -316,6 +321,93 @@ def test_python_dependencies_require_usable_modules_and_satisfied_versions(tmp_p
     assert build._artifacts(tmp_path)["python_deps"] is False
 
 
+def test_python_dependency_rejects_missing_recorded_package_payload(tmp_path):
+    _make_project(tmp_path)
+    python = _venv_python(tmp_path)
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_bytes(b"fake python")
+    _install_distributions(tmp_path, "pytest", "fastapi")
+    site = _site_packages(tmp_path)
+    remaining = site / "fastapi" / "remaining.py"
+    remaining.write_text("VALUE = 2\n", encoding="utf-8")
+    record = site / "fastapi-0.110.dist-info" / "RECORD"
+    record.write_text(
+        record.read_text(encoding="utf-8")
+        + "fastapi/remaining.py,,\n",
+        encoding="utf-8",
+    )
+    (site / "fastapi" / "__init__.py").unlink()
+
+    assert build._python_dependencies_ready(tmp_path) is False
+
+
+def test_python_dependency_rejects_any_missing_recorded_module(tmp_path):
+    _make_project(tmp_path)
+    python = _venv_python(tmp_path)
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_bytes(b"fake python")
+    _install_distributions(tmp_path, "pytest", "fastapi")
+    site = _site_packages(tmp_path)
+    remaining = site / "fastapi" / "remaining.py"
+    remaining.write_text("VALUE = 2\n", encoding="utf-8")
+    record = site / "fastapi-0.110.dist-info" / "RECORD"
+    record.write_text(
+        record.read_text(encoding="utf-8")
+        + "fastapi/remaining.py,,\n",
+        encoding="utf-8",
+    )
+    remaining.unlink()
+
+    assert build._python_dependencies_ready(tmp_path) is False
+
+
+def test_coordinator_imports_without_packaging_or_pip(tmp_path, monkeypatch):
+    source = Path(build.__file__)
+    real_import = builtins.__import__
+
+    def without_packaging(name, *args, **kwargs):
+        if name == "packaging" or name.startswith("packaging.") or name == "pip" or name.startswith("pip."):
+            raise ImportError("blocked packaging and pip")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_packaging)
+    spec = importlib.util.spec_from_file_location("isolated_incremental_build", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _make_project(tmp_path)
+    python = module._venv_python(tmp_path)
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_bytes(b"fake python")
+
+    assert module._requirements(tmp_path) is None
+    assert module._artifacts(tmp_path)["python_deps"] is False
+    assert "python_deps" in module.plan_steps({}, module._input_hashes(tmp_path), module._artifacts(tmp_path))
+
+
+def test_missing_pip_is_repaired_before_dependency_install(fake_build, monkeypatch):
+    root, commands = fake_build
+    assert build.run_build(root) == 0
+    commands.clear()
+    pip_init = _site_packages(root) / "pip" / "__init__.py"
+    pip_init.unlink()
+    (root / "requirements.txt").write_text("pytest>=8.0\nfastapi>=0.110\n# changed\n", encoding="utf-8")
+    real_runner = build._run_command
+
+    def repair_pip(command, cwd):
+        commands.append(([str(part) for part in command], Path(cwd)))
+        if command[1:3] == ["-m", "ensurepip"]:
+            pip_init.parent.mkdir(parents=True, exist_ok=True)
+            pip_init.write_text("VALUE = 1\n", encoding="utf-8")
+            return 0
+        return real_runner(command, cwd)
+
+    monkeypatch.setattr(build, "_run_command", repair_pip)
+
+    assert build.run_build(root) == 0
+    assert commands[0][0][1:3] == ["-m", "ensurepip"]
+    assert commands[1][0][1:3] == ["-m", "pip"]
+
+
 def test_python_dependency_data_files_do_not_count_as_modules(tmp_path):
     _make_project(tmp_path)
     python = _venv_python(tmp_path)
@@ -364,6 +456,24 @@ def test_pyinstaller_requires_nonempty_module_file(tmp_path, module_content):
     if module_content is not None:
         module.parent.mkdir(parents=True, exist_ok=True)
         module.write_bytes(module_content)
+
+    assert build._pyinstaller_installed(tmp_path) is False
+
+
+def test_pyinstaller_rejects_missing_recorded_module_payload(tmp_path):
+    python = _venv_python(tmp_path)
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_bytes(b"fake python")
+    _install_distribution(tmp_path, "pyinstaller", "6.0")
+    site = _site_packages(tmp_path)
+    remaining = site / "PyInstaller" / "remaining.py"
+    remaining.write_text("VALUE = 2\n", encoding="utf-8")
+    record = site / "pyinstaller-6.0.dist-info" / "RECORD"
+    record.write_text(
+        record.read_text(encoding="utf-8") + "PyInstaller/remaining.py,,\n",
+        encoding="utf-8",
+    )
+    remaining.unlink()
 
     assert build._pyinstaller_installed(tmp_path) is False
 
@@ -435,6 +545,77 @@ def test_frontend_health_probe_is_offline_and_checks_direct_dependencies(tmp_pat
     assert kwargs["env"]["npm_config_offline"] == "true"
 
 
+def test_frontend_health_probe_uses_distinct_isolated_configs(tmp_path, monkeypatch):
+    _make_project(tmp_path)
+    (tmp_path / "frontend" / "node_modules" / "next").mkdir(parents=True)
+    payload = {"dependencies": {
+        "next": {"version": "15.5.4"},
+        "react": {"version": "19.1.0"},
+        "react-dom": {"version": "19.1.0"},
+        "typescript": {"version": "5.6.0"},
+    }}
+    calls = _mock_frontend_probe(monkeypatch, payload)
+
+    assert _frontend_artifacts(tmp_path)["frontend_deps"] is True
+    environment = calls[0][1]["env"]
+    user_config = environment["npm_config_userconfig"]
+    global_config = environment["npm_config_globalconfig"]
+    assert user_config != global_config
+    assert user_config != os.devnull and global_config != os.devnull
+    assert Path(user_config).name == "user.npmrc"
+    assert Path(global_config).name == "global.npmrc"
+
+
+def test_frontend_health_rejects_installed_version_different_from_lock(tmp_path, monkeypatch):
+    _make_project(tmp_path)
+    (tmp_path / "frontend" / "node_modules" / "next").mkdir(parents=True)
+    payload = {"dependencies": {
+        "next": {"version": "15.5.4"},
+        "react": {"version": "19.2.0"},
+        "react-dom": {"version": "19.1.0"},
+        "typescript": {"version": "5.6.0"},
+    }}
+    _mock_frontend_probe(monkeypatch, payload)
+
+    assert _frontend_artifacts(tmp_path)["frontend_deps"] is False
+
+
+def test_real_offline_npm_ls_probe_accepts_complete_temp_tree(tmp_path):
+    npm = shutil.which(build._npm_name())
+    if os.name != "nt" or npm is None:
+        pytest.skip("real offline npm regression requires Windows and npm")
+    _make_project(tmp_path)
+    frontend = tmp_path / "frontend"
+    for name, version in {
+        "next": "15.5.4", "react": "19.1.0", "react-dom": "19.1.0", "typescript": "5.6.0",
+    }.items():
+        package = frontend / "node_modules" / name / "package.json"
+        package.parent.mkdir(parents=True, exist_ok=True)
+        package.write_text(json.dumps({"name": name, "version": version}), encoding="utf-8")
+
+    assert build._frontend_dependencies_installed(frontend) is True
+
+
+def test_real_offline_npm_ls_probe_rejects_lock_version_mismatch(tmp_path):
+    npm = shutil.which(build._npm_name())
+    if os.name != "nt" or npm is None:
+        pytest.skip("real offline npm regression requires Windows and npm")
+    _make_project(tmp_path)
+    frontend = tmp_path / "frontend"
+    for name, version in {
+        "next": "15.5.4", "react": "19.1.0", "react-dom": "19.1.0", "typescript": "5.6.0",
+    }.items():
+        package = frontend / "node_modules" / name / "package.json"
+        package.parent.mkdir(parents=True, exist_ok=True)
+        package.write_text(json.dumps({"name": name, "version": version}), encoding="utf-8")
+    lock_path = frontend / "package-lock.json"
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock["packages"]["node_modules/react"]["version"] = "19.2.0"
+    lock_path.write_text(json.dumps(lock), encoding="utf-8")
+
+    assert build._frontend_dependencies_installed(frontend) is False
+
+
 @pytest.mark.parametrize(
     ("payload", "returncode"),
     [
@@ -455,24 +636,107 @@ def test_invalid_frontend_probe_is_unhealthy(tmp_path, monkeypatch, payload, ret
 
 
 def _install_frontend_dependencies(root: Path) -> None:
-    manifest = json.loads((root / "frontend" / "package.json").read_text(encoding="utf-8"))
-    for section in ("dependencies", "devDependencies"):
-        for name in manifest.get(section, {}):
-            package = root / "frontend" / "node_modules" / name / "package.json"
-            package.parent.mkdir(parents=True, exist_ok=True)
-            package.write_text(json.dumps({"name": name, "version": "1.0.0"}), encoding="utf-8")
+    lock = json.loads((root / "frontend" / "package-lock.json").read_text(encoding="utf-8"))
+    for name in ("next", "react", "react-dom", "typescript"):
+        version = lock["packages"][f"node_modules/{name}"]["version"]
+        package = root / "frontend" / "node_modules" / name / "package.json"
+        package.parent.mkdir(parents=True, exist_ok=True)
+        package.write_text(json.dumps({"name": name, "version": version}), encoding="utf-8")
 
 
 def _write_fake_exe(root: Path) -> None:
+    image = bytearray(1024)
+    image[:2] = b"MZ"
+    image[0x3C:0x40] = (64).to_bytes(4, "little")
+    image[64:68] = b"PE\0\0"
+    image[68:70] = (0x8664).to_bytes(2, "little")
+    image[70:72] = (1).to_bytes(2, "little")
+    struct.pack_into("<H", image, 86, 2)  # executable image
+    image[84:86] = (0xE0).to_bytes(2, "little")
+    image[88:90] = (0x20B).to_bytes(2, "little")
+    struct.pack_into("<I", image, 104, 0x1000)  # entry point RVA
+    struct.pack_into("<I", image, 120, 0x1000)  # section alignment
+    struct.pack_into("<I", image, 124, 0x200)  # file alignment
+    struct.pack_into("<I", image, 144, 0x2000)  # image size
+    struct.pack_into("<I", image, 148, 0x200)  # headers size
+    struct.pack_into("<H", image, 156, 2)  # Windows GUI subsystem
+    section = 64 + 24 + 0xE0
+    image[section:section + 8] = b".text\0\0\0"
+    struct.pack_into("<IIII", image, section + 8, 512, 0x1000, 512, 512)
+    struct.pack_into("<I", image, section + 36, 0x60000020)
+    image[512:516] = b"\xC3\x90\x90\x90"
+    (root / "nine-quarter.exe").write_bytes(image)
+
+
+def _write_header_only_exe(root: Path) -> None:
     image = bytearray(512)
     image[:2] = b"MZ"
     image[0x3C:0x40] = (64).to_bytes(4, "little")
     image[64:68] = b"PE\0\0"
     image[68:70] = (0x8664).to_bytes(2, "little")
     image[70:72] = (1).to_bytes(2, "little")
+    struct.pack_into("<H", image, 86, 2)  # executable image
     image[84:86] = (0xE0).to_bytes(2, "little")
     image[88:90] = (0x20B).to_bytes(2, "little")
     (root / "nine-quarter.exe").write_bytes(image)
+
+
+@pytest.mark.parametrize(
+    ("offset", "format", "value"),
+    [
+        (104, "<I", 0),  # no entry point
+        (144, "<I", 0),  # no image size
+        (156, "<H", 0),  # unknown subsystem
+        (312 + 16, "<I", 0),  # no executable section payload
+        (312 + 36, "<I", 0x40000000),  # initialized data, not executable
+        (312 + 8, "<I", 0),  # no virtual section payload
+    ],
+)
+def test_non_loadable_pe_fixture_is_rejected(tmp_path, offset, format, value):
+    _write_fake_exe(tmp_path)
+    executable = tmp_path / "nine-quarter.exe"
+    image = bytearray(executable.read_bytes())
+    struct.pack_into(format, image, offset, value)
+    executable.write_bytes(image)
+
+    assert build._valid_executable(executable) is False
+
+
+def test_loadable_pe_with_multiple_sections_is_accepted(tmp_path):
+    _write_fake_exe(tmp_path)
+    executable = tmp_path / "nine-quarter.exe"
+    image = bytearray(executable.read_bytes())
+    struct.pack_into("<H", image, 70, 2)
+    image[352:392] = image[312:352]
+    struct.pack_into("<I", image, 144, 0x4000)
+    struct.pack_into("<I", image, 352 + 12, 0x3000)
+    executable.write_bytes(image)
+
+    assert build._valid_executable(executable) is True
+
+
+def test_pe_rejects_invalid_bounds_in_later_section(tmp_path):
+    _write_fake_exe(tmp_path)
+    executable = tmp_path / "nine-quarter.exe"
+    image = bytearray(executable.read_bytes())
+    struct.pack_into("<H", image, 70, 2)
+    image[352:392] = image[312:352]
+    struct.pack_into("<I", image, 352 + 16, len(image) + 1)
+    executable.write_bytes(image)
+
+    assert build._valid_executable(executable) is False
+
+
+def test_header_only_pe_fixture_is_rejected(tmp_path):
+    _write_header_only_exe(tmp_path)
+
+    assert build._valid_executable(tmp_path / "nine-quarter.exe") is False
+
+
+def test_structurally_loadable_pe_fixture_is_accepted(tmp_path):
+    _write_fake_exe(tmp_path)
+
+    assert build._valid_executable(tmp_path / "nine-quarter.exe") is True
 
 
 def _fake_command_runner(commands: list[tuple[list[str], Path]], root: Path):
@@ -483,6 +747,9 @@ def _fake_command_runner(commands: list[tuple[list[str], Path]], root: Path):
             python = _venv_python(root)
             python.parent.mkdir(parents=True, exist_ok=True)
             python.write_bytes(b"fake python")
+            pip_init = _site_packages(root) / "pip" / "__init__.py"
+            pip_init.parent.mkdir(parents=True, exist_ok=True)
+            pip_init.write_text("VALUE = 1\n", encoding="utf-8")
         elif command[1:3] == ["-m", "pip"]:
             if "-r" in command:
                 _install_distributions(root, "pytest", "fastapi")
@@ -730,6 +997,9 @@ def test_zero_exit_python_install_without_modules_is_not_success(fake_build, mon
     python = _venv_python(root)
     python.parent.mkdir(parents=True, exist_ok=True)
     python.write_bytes(b"fake python")
+    pip_init = _site_packages(root) / "pip" / "__init__.py"
+    pip_init.parent.mkdir(parents=True, exist_ok=True)
+    pip_init.write_text("VALUE = 1\n", encoding="utf-8")
     real_runner = build._run_command
 
     def no_output(command, cwd):
@@ -782,6 +1052,7 @@ def test_zero_exit_frontend_build_without_valid_build_id_is_not_success(
         commands.append(([str(part) for part in command], Path(cwd)))
         if command[1:] == ["run", "build"]:
             if content is not None:
+                build_id.parent.mkdir(parents=True, exist_ok=True)
                 build_id.write_bytes(content)
             return 0
         return real_runner(command, cwd)
@@ -793,6 +1064,78 @@ def test_zero_exit_frontend_build_without_valid_build_id_is_not_success(
     state = json.loads((root / build.STATE_FILE).read_text(encoding="utf-8"))
     assert "frontend_build" not in state["steps"]
     assert "package" not in state["steps"]
+
+
+def test_changed_frontend_no_op_build_cannot_cache_stale_artifact(fake_build, monkeypatch):
+    root, commands = fake_build
+    assert build.run_build(root) == 0
+    commands.clear()
+    page = root / "frontend" / "app" / "page.tsx"
+    page.write_text("export default function Page() { return <main>changed</main> }\n", encoding="utf-8")
+    build_id = root / "frontend" / ".next" / "BUILD_ID"
+    old_artifact = build_id.read_bytes()
+    real_runner = build._run_command
+
+    def no_frontend_output(command, cwd):
+        commands.append(([str(part) for part in command], Path(cwd)))
+        if command[1:] == ["run", "build"]:
+            return 0
+        return real_runner(command, cwd)
+
+    monkeypatch.setattr(build, "_run_command", no_frontend_output)
+
+    assert build.run_build(root) != 0
+    assert [command[1:] for command, _ in commands] == [["run", "build"]]
+    assert not build_id.exists()
+    state = json.loads((root / build.STATE_FILE).read_text(encoding="utf-8"))
+    assert not {"frontend_build", "package"} & set(state["steps"])
+    assert old_artifact == b"test-build\r\n"
+
+
+def test_changed_package_no_op_build_cannot_cache_stale_exe(fake_build, monkeypatch):
+    root, commands = fake_build
+    assert build.run_build(root) == 0
+    commands.clear()
+    (root / "build_exe.py").write_text("print('changed package')\n", encoding="utf-8")
+    executable = root / "nine-quarter.exe"
+    old_artifact = executable.read_bytes()
+
+    def no_package_output(command, cwd):
+        commands.append(([str(part) for part in command], Path(cwd)))
+        return 0
+
+    monkeypatch.setattr(build, "_run_command", no_package_output)
+
+    assert build.run_build(root) != 0
+    assert [command[1:] for command, _ in commands] == [["build_exe.py"]]
+    assert not executable.exists()
+    state = json.loads((root / build.STATE_FILE).read_text(encoding="utf-8"))
+    assert "package" not in state["steps"]
+    assert old_artifact != b""
+
+
+def test_zero_exit_npm_ci_cannot_cache_lock_mismatch(fake_build, monkeypatch):
+    root, commands = fake_build
+    assert build.run_build(root) == 0
+    commands.clear()
+    lock_path = root / "frontend" / "package-lock.json"
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock["packages"]["node_modules/react"]["version"] = "19.2.0"
+    lock_path.write_text(json.dumps(lock), encoding="utf-8")
+    real_runner = build._run_command
+
+    def no_install(command, cwd):
+        commands.append(([str(part) for part in command], Path(cwd)))
+        if command[1:] == ["ci"]:
+            return 0
+        return real_runner(command, cwd)
+
+    monkeypatch.setattr(build, "_run_command", no_install)
+
+    assert build.run_build(root) != 0
+    assert [command[1:] for command, _ in commands] == [["ci"]]
+    state = json.loads((root / build.STATE_FILE).read_text(encoding="utf-8"))
+    assert not {"frontend_deps", "frontend_build", "package"} & set(state["steps"])
 
 
 def test_zero_exit_pyinstaller_install_without_module_is_not_success(fake_build, monkeypatch):

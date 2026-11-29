@@ -8,6 +8,7 @@ are executed; successful step hashes and timestamps are stored atomically in
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import importlib.metadata
 import json
@@ -21,14 +22,20 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-try:
-    from packaging.requirements import InvalidRequirement, Requirement
-    from packaging.utils import canonicalize_name
-    from packaging.version import InvalidVersion, Version
-except ImportError:  # A fresh venv always has pip's vendored packaging.
-    from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
-    from pip._vendor.packaging.utils import canonicalize_name
-    from pip._vendor.packaging.version import InvalidVersion, Version
+def _packaging_api():
+    """Load requirement/version helpers only when health probing needs them."""
+    try:
+        from packaging.requirements import InvalidRequirement, Requirement
+        from packaging.utils import canonicalize_name
+        from packaging.version import InvalidVersion, Version
+    except ImportError:
+        try:
+            from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
+            from pip._vendor.packaging.utils import canonicalize_name
+            from pip._vendor.packaging.version import InvalidVersion, Version
+        except ImportError:
+            return None
+    return InvalidRequirement, Requirement, canonicalize_name, InvalidVersion, Version
 
 
 STEPS = ["python_deps", "tests", "frontend_deps", "frontend_build", "package"]
@@ -164,10 +171,17 @@ def plan_steps(
 
 
 def _normalize_name(name: str) -> str:
-    return canonicalize_name(name)
+    api = _packaging_api()
+    if api is None:
+        return re.sub(r"[-_.]+", "-", name).lower()
+    return api[2](name)
 
 
-def _requirements(root: Path) -> list[Requirement] | None:
+def _requirements(root: Path):
+    api = _packaging_api()
+    if api is None:
+        return None
+    _, Requirement, _, InvalidRequirement, _ = api
     try:
         lines = (root / "requirements.txt").read_text(encoding="utf-8").splitlines()
         requirements = [
@@ -208,7 +222,7 @@ def _valid_build_id(root: Path) -> bool:
 
 
 def _valid_executable(path: Path) -> bool:
-    """Check the Windows PE headers and bounds of all declared section data."""
+    """Reject header-only images and require a bounded executable entry point."""
     try:
         with path.open("rb") as stream:
             size = os.fstat(stream.fileno()).st_size
@@ -225,25 +239,65 @@ def _valid_executable(path: Path) -> bool:
             if len(coff) != 20:
                 return False
             machine, sections = struct.unpack_from("<HH", coff)
+            characteristics = struct.unpack_from("<H", coff, 18)[0]
             optional_size = struct.unpack_from("<H", coff, 16)[0]
-            if machine not in {0x14C, 0x8664, 0xAA64} or not 0 < sections <= 96:
+            if (
+                machine not in {0x14C, 0x8664, 0xAA64}
+                or not 0 < sections <= 96
+                or not characteristics & 0x0002
+                or optional_size < 70
+            ):
                 return False
             optional_offset = pe_offset + 24
             if optional_offset + optional_size > size:
                 return False
             stream.seek(optional_offset)
-            if stream.read(2) not in {b"\x0b\x01", b"\x0b\x02"}:
+            optional = stream.read(optional_size)
+            magic = struct.unpack_from("<H", optional)[0]
+            if magic not in {0x10B, 0x20B} or optional_size < (96 if magic == 0x10B else 112):
+                return False
+            entry_point = struct.unpack_from("<I", optional, 16)[0]
+            section_alignment = struct.unpack_from("<I", optional, 32)[0]
+            size_of_image = struct.unpack_from("<I", optional, 56)[0]
+            size_of_headers = struct.unpack_from("<I", optional, 60)[0]
+            subsystem = struct.unpack_from("<H", optional, 68)[0]
+            if (
+                not entry_point
+                or entry_point >= size_of_image
+                or size_of_image <= size_of_headers
+                or not size_of_headers
+                or size_of_headers > size
+                or subsystem not in {1, 2, 3}
+                or not section_alignment
+                or section_alignment & (section_alignment - 1)
+            ):
                 return False
             section_offset = optional_offset + optional_size
             if section_offset + sections * 40 > size:
                 return False
             stream.seek(section_offset)
-            for _ in range(sections):
+            executable_entry = False
+            for index in range(sections):
+                stream.seek(section_offset + index * 40)
                 section = stream.read(40)
-                raw_size, raw_offset = struct.unpack_from("<II", section, 16)
-                if raw_size and (raw_offset > size or raw_size > size - raw_offset):
+                if len(section) != 40:
                     return False
-            return True
+                virtual_size, virtual_address, raw_size, raw_offset = struct.unpack_from("<IIII", section, 8)
+                section_characteristics = struct.unpack_from("<I", section, 36)[0]
+                span = max(virtual_size, raw_size)
+                if virtual_address + span > size_of_image:
+                    return False
+                if raw_size and (raw_offset < size_of_headers or raw_offset > size or raw_size > size - raw_offset):
+                    return False
+                if section_characteristics & 0x20000000:
+                    if not raw_size or not virtual_size:
+                        return False
+                    stream.seek(raw_offset)
+                    if not any(stream.read(min(raw_size, 64))):
+                        return False
+                    if virtual_address <= entry_point < virtual_address + span:
+                        executable_entry = True
+            return executable_entry
     except (OSError, struct.error):
         return False
 
@@ -260,25 +314,43 @@ def _distribution(root: Path, name: str):
 
 
 def _distribution_has_module(distribution) -> bool:
+    """Require the complete recorded code payload, not any surviving module."""
     try:
         files = distribution.files or []
+        record = distribution.read_text("RECORD")
+        if record is not None:
+            # importlib.metadata.files omits missing RECORD entries on some
+            # Python versions, which would hide exactly the corruption we need
+            # to detect. Parse the recorded paths ourselves instead.
+            files = [Path(row[0]) for row in csv.reader(record.splitlines()) if row and row[0]]
+        modules = []
         for entry in files:
             parts = entry.parts
             if not parts or parts[0].endswith((".dist-info", ".egg-info", ".data")):
                 continue
             if entry.suffix in {".py", ".so", ".pyd"} and "__pycache__" not in parts:
-                if _usable_file(distribution.locate_file(entry)):
-                    return True
+                modules.append(entry)
+        if not modules or any(not _usable_file(distribution.locate_file(entry)) for entry in modules):
+            return False
         top_level = distribution.read_text("top_level.txt") or ""
+        parent = distribution.locate_file("")
         for name in top_level.splitlines():
             if not re.fullmatch(r"[A-Za-z_]\w*", name):
                 continue
-            parent = distribution.locate_file("")
             if _usable_file(parent / name / "__init__.py") or _usable_file(parent / f"{name}.py"):
-                return True
+                continue
+            # Namespace packages have no initializer, but must still have a
+            # recorded nonempty module beneath the expected top-level name.
+            prefix = name + "/"
+            if not any(
+                entry.suffix in {".py", ".so", ".pyd"}
+                and entry.as_posix().startswith(prefix)
+                for entry in modules
+            ):
+                return False
+        return True
     except (OSError, ValueError):
         return False
-    return False
 
 
 def _python_dependencies_ready(root: Path) -> bool:
@@ -294,16 +366,26 @@ def _python_dependencies_ready(root: Path) -> bool:
         if distribution is None or not _distribution_has_module(distribution):
             return False
         try:
-            if not requirement.specifier.contains(Version(distribution.version), prereleases=True):
+            api = _packaging_api()
+            if api is None:
                 return False
-        except InvalidVersion:
+            if not requirement.specifier.contains(api[4](distribution.version), prereleases=True):
+                return False
+        except (api[3], ImportError):
             return False
     return True
 
 
 def _pyinstaller_installed(root: Path) -> bool:
-    return _usable_file(_venv_python(root)) and any(
-        _usable_file(site / "PyInstaller" / "__init__.py") for site in _site_packages(root)
+    if not _usable_file(_venv_python(root)):
+        return False
+    distribution = _distribution(root, "pyinstaller")
+    return (
+        distribution is not None
+        and _distribution_has_module(distribution)
+        and any(
+            _usable_file(site / "PyInstaller" / "__init__.py") for site in _site_packages(root)
+        )
     )
 
 
@@ -311,7 +393,8 @@ def _npm_name() -> str:
     return "npm.cmd" if os.name == "nt" else "npm"
 
 
-def _frontend_direct_dependencies(root: Path) -> set[str] | None:
+def _frontend_direct_dependencies(root: Path) -> dict[str, str] | None:
+    """Return direct dependency names mapped to their exact lockfile versions."""
     try:
         manifest = json.loads((root / "package.json").read_text(encoding="utf-8"))
         lock = json.loads((root / "package-lock.json").read_text(encoding="utf-8"))
@@ -323,17 +406,26 @@ def _frontend_direct_dependencies(root: Path) -> set[str] | None:
                 return None
             manifest_deps.update(value)
         packages = lock.get("packages")
-        if isinstance(packages, dict) and isinstance(packages.get(""), dict):
+        modern_lock = isinstance(packages, dict) and isinstance(packages.get(""), dict)
+        if modern_lock:
             for section in ("dependencies", "devDependencies", "optionalDependencies"):
                 value = packages[""].get(section, {})
                 if not isinstance(value, dict):
                     return None
                 lock_deps.update(value)
+            records = packages
         else:
             lock_deps = lock.get("dependencies", {})
             if not isinstance(lock_deps, dict):
                 return None
-        return {str(name) for name in manifest_deps} | {str(name) for name in lock_deps}
+            records = lock_deps
+        expected: dict[str, str] = {}
+        for name in {str(name) for name in manifest_deps} | {str(name) for name in lock_deps}:
+            record = records.get(f"node_modules/{name}") if modern_lock else records.get(name)
+            if not isinstance(record, dict) or not isinstance(record.get("version"), str) or not record["version"]:
+                return None
+            expected[name] = record["version"]
+        return expected
     except (OSError, ValueError, TypeError, AttributeError):
         return None
 
@@ -350,15 +442,20 @@ def _frontend_dependencies_installed(root: Path) -> bool:
         "npm_config_fund": "false",
         "npm_config_update_notifier": "false",
         "npm_config_progress": "false",
-        "npm_config_userconfig": os.devnull,
-        "npm_config_globalconfig": os.devnull,
     })
     command = [
         _npm_name(), "ls", "--depth=0", "--json", "--offline", "--ignore-scripts",
     ]
     try:
         with tempfile.TemporaryDirectory(prefix="nq-npm-probe-") as cache:
-            environment["npm_config_cache"] = cache
+            probe_dir = Path(cache)
+            user_config = probe_dir / "user.npmrc"
+            global_config = probe_dir / "global.npmrc"
+            user_config.touch()
+            global_config.touch()
+            environment["npm_config_cache"] = str(probe_dir / "cache")
+            environment["npm_config_userconfig"] = str(user_config)
+            environment["npm_config_globalconfig"] = str(global_config)
             completed = subprocess.run(
                 command,
                 cwd=str(root),
@@ -378,8 +475,8 @@ def _frontend_dependencies_installed(root: Path) -> bool:
             return False
         return all(
             isinstance(installed.get(name), dict)
-            and bool(installed[name].get("version"))
-            for name in expected
+            and installed[name].get("version") == version
+            for name, version in expected.items()
         )
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
         return False
@@ -410,6 +507,25 @@ def _base_python_command() -> list[str]:
     if launcher:
         return [launcher, "-3.12", "-m", "venv", ".venv"]
     return [sys.executable, "-m", "venv", ".venv"]
+
+
+def _pip_installed(root: Path) -> bool:
+    return _usable_file(_venv_python(root)) and any(
+        _usable_file(site / "pip" / "__init__.py") for site in _site_packages(root)
+    )
+
+
+def _ensure_pip(root: Path, python: Path) -> int:
+    if _pip_installed(root):
+        return 0
+    print("[venv] Restoring pip with ensurepip", flush=True)
+    result = _run_command([str(python), "-m", "ensurepip", "--upgrade"], root)
+    if result != 0:
+        return result
+    if not _pip_installed(root):
+        print("ERROR: ensurepip exited zero but pip is still missing or empty.", file=sys.stderr, flush=True)
+        return 1
+    return 0
 
 
 def _run_command(command: list[str], cwd: Path) -> int:
@@ -578,6 +694,18 @@ def _step_postcondition(step: str, root: Path) -> bool:
     return True
 
 
+def _invalidate_step_outputs(step: str, root: Path) -> None:
+    """Remove old expected artifacts so a zero-exit no-op cannot look fresh."""
+    if step == "frontend_build":
+        output = root / "frontend" / ".next"
+        if output.is_dir():
+            shutil.rmtree(output)
+        else:
+            output.unlink(missing_ok=True)
+    elif step == "package":
+        (root / "nine-quarter.exe").unlink(missing_ok=True)
+
+
 def run_build(root: Path, force: bool = False) -> int:
     """Run required build steps and return the first nonzero command status."""
     root = Path(root).resolve()
@@ -605,7 +733,16 @@ def run_build(root: Path, force: bool = False) -> int:
     frontend = root / "frontend"
     for step in planned:
         print(f"[build] {step}", flush=True)
+        try:
+            _invalidate_step_outputs(step, root)
+        except OSError as exc:
+            print(f"ERROR: could not invalidate old {step} output: {exc}", file=sys.stderr, flush=True)
+            return 1
         if step == "python_deps":
+            pip_result = _ensure_pip(root, python)
+            if pip_result != 0:
+                print(f"ERROR: {step} failed while restoring pip (exit {pip_result}).", file=sys.stderr, flush=True)
+                return pip_result
             command = [str(python), "-m", "pip", "install", "-r", "requirements.txt"]
             cwd = root
         elif step == "tests":
@@ -619,6 +756,10 @@ def run_build(root: Path, force: bool = False) -> int:
             cwd = frontend
         else:
             if not artifacts.get("pyinstaller", True):
+                pip_result = _ensure_pip(root, python)
+                if pip_result != 0:
+                    print(f"ERROR: {step} failed while restoring pip (exit {pip_result}).", file=sys.stderr, flush=True)
+                    return pip_result
                 install = [str(python), "-m", "pip", "install", "pyinstaller"]
                 result = _run_command(install, root)
                 if result != 0:
