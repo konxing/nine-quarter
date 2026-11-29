@@ -39,6 +39,9 @@ class TestSelfcheckWithoutConsole:
         payload = json.loads(out.read_text(encoding="utf-8"))
         assert payload["root"] == str(tmp_path)
         assert payload["version"] == "3.0.0"
+        assert "python_ok" in payload
+        assert "node_ok" in payload
+        assert "winget_ok" in payload
         assert payload["schema_version"] == 0
         assert payload["frontend_build"] is False
         assert payload["needs_setup"] is True

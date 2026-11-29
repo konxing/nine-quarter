@@ -164,8 +164,8 @@ class App(tk.Tk):
     @staticmethod
     def _first_incomplete(st: core.Status) -> int:
         """引导直接停在第一个未完成的步骤，已完成的不再重复点。"""
-        if not (st.venv_python and st.python_deps and st.node_modules and st.npm_ok
-                and st.frontend_build):
+        if not (st.python_ok and st.node_ok and st.venv_python and st.python_deps
+                and st.node_modules and st.npm_ok and st.frontend_build):
             return 0
         if st.bars <= 0:
             return 1
@@ -215,19 +215,23 @@ class App(tk.Tk):
 
         if self._step == 0:
             self._label(box, "环境准备", size=13, bold=True).pack(anchor="w")
-            self._label(box, "检查 Python 虚拟环境、后端依赖与前端依赖。",
+            self._label(box, "检查并自动安装 Python、Node.js，再准备项目依赖。",
                         size=9, color=SUB).pack(anchor="w", pady=(2, 10))
+            self._pill(box, "Python 3.12+", st.python_ok)
+            self._pill(box, "Node.js 20+", st.node_ok)
+            self._pill(box, "winget 自动安装", st.winget_ok)
             self._pill(box, "虚拟环境 .venv", st.venv_python is not None)
             self._pill(box, "后端依赖", st.python_deps)
             self._pill(box, "Node.js / npm", st.npm_ok)
             self._pill(box, "前端依赖 node_modules", st.node_modules)
             self._pill(box, "前端生产构建", st.frontend_build)
-            if not st.npm_ok:
-                self._label(box, "未检测到 npm：请先安装 Node.js 20/22 LTS（nodejs.org），"
-                                 "装完点「刷新状态」。", size=9, color=WARN).pack(anchor="w", pady=(8, 0))
+            if not st.winget_ok and not (st.python_ok and st.node_ok):
+                self._label(box, "未检测到 winget：请安装 Microsoft 应用安装器，或手动访问 "
+                                 "python.org / nodejs.org 安装后点「刷新状态」。",
+                            size=9, color=WARN).pack(anchor="w", pady=(8, 0))
             btns = tk.Frame(box, bg=CARD)
             btns.pack(fill="x", pady=(14, 0))
-            self._button(btns, "一键准备环境", self._task_env, primary=True).pack(side="left")
+            self._button(btns, "一键安装并准备环境", self._task_env, primary=True).pack(side="left")
             self._button(btns, "下一步", lambda: self._goto(1), width=10).pack(side="left", padx=8)
         elif self._step == 1:
             self._label(box, "行情数据", size=13, bold=True).pack(anchor="w")
@@ -367,6 +371,9 @@ class App(tk.Tk):
 
     def _task_env(self):
         def job(log, stop):
+            log("检查前置环境，缺失时通过 winget 自动安装…")
+            if core.ensure_prerequisites(log, stop) != 0:
+                return -1
             if core.venv_python(self.root_dir) is None:
                 log("创建虚拟环境 .venv …")
                 if core.create_venv(self.root_dir, log, stop) != 0:

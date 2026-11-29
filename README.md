@@ -49,9 +49,9 @@ nine-quarter/
 
 ## 快速开始（Windows，两步）
 
-前置：Python 3.12（安装时勾选 Add to PATH）+ Node.js 20/22 LTS。
+前置：Windows 10/11。`build.bat` 会先检测 Python 3.12+ 与 Node.js 20+，缺失时通过 Microsoft `winget` 自动静默安装；安装途中如弹出 UAC，请确认。若系统没有 `winget`，脚本会打开官方下载页并明确停止，不会假装安装成功。
 
-1. **双击 `build.bat`**：一个脚本做完所有准备——创建 `.venv`、装后端依赖、装 PyInstaller、跑后端测试、`npm ci`、前端生产构建、打包出 `nine-quarter.exe`。任一步失败都会停止。
+1. **双击 `build.bat`**：一个脚本做完所有准备——检测并自动安装 Python/Node.js、创建 `.venv`、装后端依赖、装 PyInstaller、跑后端测试、`npm ci`、前端生产构建、打包出 `nine-quarter.exe`。任一步失败都会停止。
 2. **双击 `nine-quarter.exe`**：首次引导自动停在第一个未完成的步骤——① 环境 → ② 行情回填（约 15～20 分钟，可中断续跑）→ ③ AI 配置（地址/模型/Key，可测试连接，Key 只显示掩码）→ ④ 健康检查通过后启动并打开浏览器。
 
 以后每次启动只需双击 `nine-quarter.exe`。
@@ -95,7 +95,7 @@ git clone https://github.com/konxing/nine-quarter.git
 
 然后**双击 `build.bat`，再双击 `nine-quarter.exe`**，跟着引导走完即可。就这两步。
 
-仓库里不含 `.venv`、`node_modules`、数据库、日志、报告、`.env` 和 EXE（都在 `.gitignore` 里）：`build.bat` 负责装依赖并打包，启动器引导负责回填数据与配置 AI。
+仓库里不含 `.venv`、`node_modules`、数据库、日志、报告、`.env` 和 EXE（都在 `.gitignore` 里）：`build.bat` 负责检测/安装前置环境、装依赖并打包，启动器引导负责回填数据与配置 AI。
 
 > macOS/Linux：`build.bat`/EXE 仅面向 Windows。其它平台手动执行 `python -m venv .venv`、`.venv/bin/python -m pip install -r requirements.txt`、`cd frontend && npm ci && npm run build`，再分别运行 `.venv/bin/python -m backend.cli serve --port 8000` 与 `npm run start`。
 

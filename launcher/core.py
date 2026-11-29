@@ -46,6 +46,164 @@ def npm_executable() -> str | None:
     return shutil.which("npm.cmd") or shutil.which("npm")
 
 
+def winget_executable() -> str | None:
+    return shutil.which("winget.exe") or shutil.which("winget")
+
+
+def _run_text(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=15, creationflags=_NO_WINDOW)
+
+
+def python_command() -> list[str] | None:
+    """Find a working Python 3.12+ command, including the py launcher."""
+    candidates: list[list[str]] = []
+    py = shutil.which("py")
+    if py:
+        candidates.append([py, "-3.12"])
+    for name in ("python", "python3"):
+        found = shutil.which(name)
+        if found:
+            candidates.append([found])
+
+    known: list[Path] = []
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        known.extend(sorted(Path(local).glob("Programs/Python/Python3*/python.exe"),
+                            reverse=True))
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    known.extend(sorted(Path(program_files).glob("Python3*/python.exe"), reverse=True))
+    candidates.extend([[str(path)] for path in known if path.is_file()])
+
+    for cmd in candidates:
+        try:
+            result = _run_text(cmd + ["-c", "import sys;print('%d.%d'%sys.version_info[:2])"])
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode != 0:
+            continue
+        try:
+            major, minor = (int(part) for part in result.stdout.strip().split(".")[:2])
+        except ValueError:
+            continue
+        if major == 3 and minor >= 12:
+            return cmd
+    return None
+
+
+def python_runtime_ok() -> bool:
+    return python_command() is not None
+
+
+def node_executable() -> str | None:
+    found = shutil.which("node.exe") or shutil.which("node")
+    if found:
+        return found
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    candidate = Path(program_files) / "nodejs" / "node.exe"
+    return str(candidate) if candidate.is_file() else None
+
+
+def node_runtime_ok() -> bool:
+    node = node_executable()
+    if not node:
+        return False
+    try:
+        result = _run_text([node, "--version"])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0 or not result.stdout.strip().startswith("v"):
+        return False
+    try:
+        return int(result.stdout.strip().lstrip("v").split(".")[0]) >= 20
+    except ValueError:
+        return False
+
+
+def merge_path(current: str, *prefixes: str) -> str:
+    """Put refreshed prefixes first while preserving order and removing duplicates."""
+    parts = [part.strip().strip('"') for part in ";".join(prefixes).split(";") if part.strip()]
+    parts.extend(part.strip().strip('"') for part in current.split(";") if part.strip())
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for part in parts:
+        key = part.casefold()
+        if key not in seen:
+            seen.add(key)
+            ordered.append(part)
+    return ";".join(ordered)
+
+
+def refresh_path() -> None:
+    """Refresh this process PATH after winget updates machine/user environment."""
+    if os.name != "nt":
+        return
+    paths: list[str] = []
+    try:
+        import winreg
+
+        for hive, name in (
+            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+            (winreg.HKEY_CURRENT_USER, r"Environment"),
+        ):
+            try:
+                with winreg.OpenKey(hive, name) as key:
+                    value, _ = winreg.QueryValueEx(key, "Path")
+                    paths.append(str(value))
+            except OSError:
+                pass
+    except ImportError:
+        pass
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    paths.append(str(Path(program_files) / "nodejs"))
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        paths.extend(str(path) for path in sorted(
+            Path(local).glob("Programs/Python/Python3*"), reverse=True))
+        paths.extend(str(path / "Scripts") for path in sorted(
+            Path(local).glob("Programs/Python/Python3*"), reverse=True))
+    os.environ["Path"] = merge_path(os.environ.get("Path", ""), *paths)
+
+
+def _install_package(package_id: str, label: str, verify, log, stop) -> int:
+    winget = winget_executable()
+    if not winget:
+        log("未检测到 winget，无法自动安装前置环境。")
+        log("请安装 Microsoft 应用安装器，或手动访问 python.org / nodejs.org。")
+        return -1
+    log(f"开始安装 {label}（winget：{package_id}）…")
+    rc = run_step([
+        winget, "install", "--id", package_id, "--exact", "--source", "winget",
+        "--silent", "--accept-package-agreements", "--accept-source-agreements",
+        "--no-upgrade", "--disable-interactivity",
+    ], Path.home(), log, stop)
+    refresh_path()
+    if rc != 0:
+        log(f"{label} 安装失败（退出码 {rc}）。")
+        return -1
+    if not verify():
+        log(f"{label} 安装后仍未通过版本检测，请重启启动器后重试。")
+        return -1
+    log(f"{label} 已安装并通过检测。")
+    return 0
+
+
+def ensure_prerequisites(log, stop=None) -> int:
+    """Install missing Python/Node through winget, then verify in this process."""
+    refresh_path()
+    if not python_runtime_ok():
+        rc = _install_package("Python.Python.3.12", "Python 3.12", python_runtime_ok, log, stop)
+        if rc != 0:
+            return rc
+    if not node_runtime_ok():
+        rc = _install_package("OpenJS.NodeJS.LTS", "Node.js LTS", node_runtime_ok, log, stop)
+        if rc != 0:
+            return rc
+    return 0
+
+
+
 def port_open(port: int, host: str = "127.0.0.1") -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.4)
@@ -220,6 +378,9 @@ def python_deps_ok(py: Path) -> bool:
 @dataclass
 class Status:
     root: Path
+    python_ok: bool = False
+    node_ok: bool = False
+    winget_ok: bool = False
     venv_python: Path | None = None
     python_deps: bool = False
     node_modules: bool = False
@@ -238,7 +399,8 @@ class Status:
 
     @property
     def needs_setup(self) -> bool:
-        return not (self.python_deps and self.node_modules and self.npm_ok
+        return not (self.python_ok and self.node_ok and self.python_deps
+                    and self.node_modules and self.npm_ok
                     and self.frontend_build and self.bars > 0
                     and self.ai.get("configured"))
 
@@ -269,11 +431,14 @@ def detect(root: Path) -> Status:
             backend_ready = health.get("name") == "nine-quarter" and bool(health.get("ready"))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             backend_ready = False
+    python_ok = python_runtime_ok()
+    node_ok = node_runtime_ok()
     return Status(
-        root=root, venv_python=py,
+        root=root, python_ok=python_ok, node_ok=node_ok,
+        winget_ok=winget_executable() is not None, venv_python=py,
         python_deps=python_deps_ok(py) if py else False,
         node_modules=(root / "frontend" / "node_modules" / "next").exists(),
-        npm_ok=npm_executable() is not None,
+        npm_ok=npm_executable() is not None and node_ok,
         frontend_build=frontend_built(root),
         db_exists=db_exists, schema_version=schema_version,
         version=release_version(root), bars=bars, stocks=stocks,
@@ -337,11 +502,11 @@ def run_step(cmd: list[str], cwd: Path, log, stop: threading.Event | None = None
 
 
 def create_venv(root: Path, log, stop=None) -> int:
-    py = shutil.which("python") or shutil.which("py")
-    if not py:
-        log("未找到系统 Python，请先安装 Python 3.12。")
+    command = python_command()
+    if not command:
+        log("未找到可用的 Python 3.12+，请先完成前置环境安装。")
         return -1
-    return run_step([py, "-m", "venv", ".venv"], Path(root), log, stop)
+    return run_step(command + ["-m", "venv", ".venv"], Path(root), log, stop)
 
 
 def install_python_deps(root: Path, log, stop=None) -> int:

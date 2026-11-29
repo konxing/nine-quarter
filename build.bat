@@ -5,8 +5,14 @@ rem ASCII only on purpose: cmd.exe parses non-ASCII batch files unreliably.
 setlocal
 cd /d "%~dp0"
 
+if not defined NQ_BOOTSTRAPPED (
+  echo [0/6] Check and install Python / Node.js prerequisites
+  powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\bootstrap-prereqs.ps1"
+  exit /b %errorlevel%
+)
+
 echo [1/6] Python virtual environment
-if not exist ".venv\Scripts\python.exe" py -3 -m venv .venv 2>nul
+if not exist ".venv\Scripts\python.exe" py -3.12 -m venv .venv 2>nul
 if not exist ".venv\Scripts\python.exe" python -m venv .venv
 if not exist ".venv\Scripts\python.exe" (
   echo ERROR: Python not found. Install Python 3.12 from python.org, then rerun.

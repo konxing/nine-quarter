@@ -22,6 +22,9 @@ def main():
         payload = {
             "root": str(st.root),
             "venv_python": str(st.venv_python) if st.venv_python else None,
+            "python_ok": st.python_ok,
+            "node_ok": st.node_ok,
+            "winget_ok": st.winget_ok,
             "python_deps": st.python_deps,
             "node_modules": st.node_modules,
             "frontend_build": st.frontend_build,
