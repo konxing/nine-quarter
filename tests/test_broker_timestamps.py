@@ -245,3 +245,192 @@ def test_same_day_buy_trade_failure_rolls_back_timestamped_fill(conn):
     assert process_pending_orders(conn, "2026-11-10", {
         "sh.600000": bar(trade_at=QUOTE_AT)}) == []
     assert conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1
+
+
+def seed_other_holding(conn, current_close=11.0, prior_close=10.0):
+    record_buy(conn, "sh.600001", "2026-11-06", 1000, 10.0,
+               trade_costs(10000, "buy"))
+    if prior_close is not None:
+        conn.execute(
+            "INSERT INTO daily_bars(code,date,close) VALUES (?,?,?)",
+            ("sh.600001", "2026-11-09", prior_close))
+    conn.execute(
+        "INSERT INTO daily_bars(code,date,close) VALUES (?,?,?)",
+        ("sh.600001", "2026-11-10", current_close))
+
+
+@pytest.mark.parametrize("current_close", [10.0, 11.0])
+def test_same_day_sizing_ignores_current_day_close_and_respects_pit_cap(
+        conn, current_close):
+    seed_other_holding(conn, current_close=current_close)
+    conn.commit()
+    oid = order(conn, shares=2000)
+    cash_before = get_account(conn)["cash"]
+
+    events = process_pending_orders(
+        conn, "2026-11-10", {"sh.600000": bar(trade_at=QUOTE_AT)},
+        max_position_weight=0.20)
+
+    trade = conn.execute("SELECT shares FROM trades").fetchone()
+    # 前日其他持仓 10,000 + 现金约 89,994.90：20% 仓位上限只允许 1,900 股。
+    # 当日收盘从 10 改成 11 不得放大为 2,000 股。
+    assert trade["shares"] == 1900
+    target_value = 1900 * 10.0
+    pit_equity = cash_before + 1000 * 10.0 + target_value
+    assert target_value / pit_equity <= 0.20
+    assert status(conn, oid) == "filled"
+    assert len(events) == 1
+
+
+@pytest.mark.parametrize("holding_quote_at", [
+    "2026-11-10T10:00:30+08:00",
+    QUOTE_AT,
+    "2026-11-10T02:00:30Z",
+], ids=["before-target", "at-target", "normalized-utc"])
+def test_same_day_sizing_uses_eligible_execution_time_holding_quote(
+        conn, holding_quote_at):
+    seed_other_holding(conn, current_close=1.0)
+    conn.commit()
+    oid = order(conn, shares=2000)
+
+    process_pending_orders(
+        conn, "2026-11-10", {
+            "sh.600000": bar(trade_at=QUOTE_AT),
+            "sh.600001": bar(close=11.0, trade_at=holding_quote_at),
+        }, max_position_weight=0.20)
+
+    trade = conn.execute("SELECT shares FROM trades").fetchone()
+    # 执行时其他持仓市值 11,000，使 2,000 股仍处于 20% 上限内。
+    assert trade["shares"] == 2000
+    assert status(conn, oid) == "filled"
+
+
+@pytest.mark.parametrize("holding_quote_at", [
+    "2026-11-10T10:02:00+08:00",  # 晚于目标证券执行行情
+    "2026-11-10T10:00:00+08:00",  # 未严格晚于决策
+    "2026-11-10T09:59:00+08:00",
+    "2026-11-10T10:00:30",         # 无时区
+    "not-a-timestamp",
+    "2026-11-09T10:00:30+08:00",  # 上海日期不匹配
+    None,
+], ids=["after-target", "at-decision", "before-decision", "naive",
+        "malformed", "wrong-date", "missing"])
+def test_same_day_sizing_rejects_unusable_holding_quotes(conn, holding_quote_at):
+    seed_other_holding(conn)
+    conn.commit()
+    order(conn, shares=2000)
+    holding_bar = bar(close=11.0, trade_at=holding_quote_at)
+
+    process_pending_orders(
+        conn, "2026-11-10", {
+            "sh.600000": bar(trade_at=QUOTE_AT),
+            "sh.600001": holding_bar,
+        }, max_position_weight=0.20)
+
+    # 不可用实时行情必须退回前日收盘 10，不能使用当前日收盘 11。
+    assert conn.execute("SELECT shares FROM trades").fetchone()[0] == 1900
+
+
+@pytest.mark.parametrize("holding_close", [None, "bad", float("nan"), 0.0, -1.0],
+                         ids=["missing", "malformed", "nan", "zero", "negative"])
+def test_same_day_sizing_rejects_invalid_realtime_holding_prices(
+        conn, holding_close):
+    seed_other_holding(conn)
+    conn.commit()
+    order(conn, shares=2000)
+
+    process_pending_orders(
+        conn, "2026-11-10", {
+            "sh.600000": bar(trade_at=QUOTE_AT),
+            "sh.600001": bar(close=holding_close,
+                             trade_at="2026-11-10T10:00:30+08:00"),
+        }, max_position_weight=0.20)
+
+    assert conn.execute("SELECT shares FROM trades").fetchone()[0] == 1900
+
+
+def test_same_day_sizing_falls_back_to_avg_cost_without_prior_session(conn):
+    seed_other_holding(conn, prior_close=None)
+    conn.commit()
+    order(conn, shares=2000)
+
+    process_pending_orders(
+        conn, "2026-11-10", {"sh.600000": bar(trade_at=QUOTE_AT)},
+        max_position_weight=0.20)
+
+    # 无前日收盘时按含费成本 10.0051 估值，仍只能买 1,900 股。
+    assert conn.execute("SELECT shares FROM trades").fetchone()[0] == 1900
+
+
+@pytest.mark.parametrize(("side", "quote_at", "expected"), [
+    ("buy", "2026-11-11T09:30:00+08:00", "2026-11-11T09:30:00+08:00"),
+    ("buy", "2026-11-11T01:30:00Z", "2026-11-11T01:30:00Z"),
+    ("sell", "2026-11-11T09:30:00+08:00", "2026-11-11T09:30:00+08:00"),
+    ("buy", "not-a-timestamp", None),
+    ("sell", "2026-11-11T09:30:00", None),
+    ("buy", "2026-11-10T09:30:00+08:00", None),
+    ("sell", DECISION_AT, None),
+    ("buy", "2026-11-10T09:59:00+08:00", None),
+    ("buy", "2026-11-11T16:00:00Z", None),
+], ids=["valid-buy", "valid-utc-buy", "valid-sell", "malformed", "naive",
+        "stale-date", "equal-decision", "before-decision", "wrong-shanghai-date"])
+def test_next_day_fill_persists_only_reliable_optional_trade_at(
+        conn, side, quote_at, expected):
+    if side == "sell":
+        record_buy(conn, "sh.600000", "2026-11-06", 1000, 10.0,
+                   trade_costs(10000, "buy"))
+        conn.commit()
+    oid = order(conn, side=side, shares=500)
+
+    process_pending_orders(conn, "2026-11-11", {
+        "sh.600000": bar(open=10.5, trade_at=quote_at)})
+
+    assert status(conn, oid) == "filled"
+    trade = conn.execute(
+        "SELECT trade_at,price_source FROM trades").fetchone()
+    assert (trade["trade_at"], trade["price_source"]) == (expected, "daily_open")
+
+
+def test_next_day_quote_with_malformed_decision_has_no_persisted_timestamp(conn):
+    oid = order(conn, decision_at="not-a-timestamp")
+
+    process_pending_orders(conn, "2026-11-11", {
+        "sh.600000": bar(trade_at="2026-11-11T09:30:00+08:00")})
+
+    assert status(conn, oid) == "filled"
+    assert conn.execute("SELECT trade_at FROM trades").fetchone()[0] is None
+
+
+def test_next_day_valid_quote_without_decision_can_persist_timestamp(conn):
+    oid = order(conn, decision_at=None)
+    quote_at = "2026-11-11T09:30:00+08:00"
+
+    process_pending_orders(conn, "2026-11-11", {
+        "sh.600000": bar(trade_at=quote_at)})
+
+    assert status(conn, oid) == "filled"
+    assert conn.execute("SELECT trade_at FROM trades").fetchone()[0] == quote_at
+
+
+def test_successful_same_day_sell_persists_provenance_and_updates_ledger(conn):
+    record_buy(conn, "sh.600000", "2026-11-06", 1000, 10.0,
+               trade_costs(10000, "buy"))
+    conn.commit()
+    cash_before = get_account(conn)["cash"]
+    oid = order(conn, side="sell", shares=500)
+
+    events = process_pending_orders(
+        conn, "2026-11-10", {"sh.600000": bar(open=10.5, trade_at=QUOTE_AT)},
+        price_source="realtime_snapshot")
+
+    assert len(events) == 1
+    assert status(conn, oid) == "filled"
+    trade = conn.execute(
+        "SELECT side,shares,price,trade_at,price_source FROM trades").fetchone()
+    assert (trade["side"], trade["shares"], trade["price"], trade["trade_at"],
+            trade["price_source"]) == (
+                "sell", 500, 10.5, QUOTE_AT, "realtime_snapshot")
+    # 卖出 5,250，佣金 5、印花税 2.63、过户费 0.05，净入账 5,242.32。
+    assert get_account(conn)["cash"] == pytest.approx(cash_before + 5242.32)
+    lot = conn.execute("SELECT buy_date,shares FROM position_lots").fetchone()
+    assert (lot["buy_date"], lot["shares"]) == ("2026-11-06", 500)

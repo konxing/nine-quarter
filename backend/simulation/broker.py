@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+import math
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -110,21 +111,75 @@ def _same_day_timestamp_ok(decision_at: object, quote_at: object,
     return quote_after_decision and shanghai_date == trade_date
 
 
-def _latest_price_on_or_before(conn, code: str, date: str) -> float | None:
+def _reliable_trade_at(value: object, decision_at: object,
+                       trade_date: str) -> str | None:
+    """可选成交时间：aware、上海日期正确且严格晚于已有决策，否则不落库。"""
+    quote = _aware_iso8601(value)
+    if quote is None:
+        return None
+    try:
+        if quote.astimezone(_SHANGHAI).date().isoformat() != trade_date:
+            return None
+        if decision_at is not None:
+            decision = _aware_iso8601(decision_at)
+            if (decision is None
+                    or quote.astimezone(timezone.utc)
+                    <= decision.astimezone(timezone.utc)):
+                return None
+    except (ValueError, OverflowError):
+        return None
+    return value
+
+
+def _holding_realtime_price(holding_bar: dict | None, decision_at: object,
+                            execution_at: object, trade_date: str) -> float | None:
+    """仅接受决策后且不晚于目标执行行情的其他持仓实时快照收盘价。"""
+    if not isinstance(holding_bar, dict) or not _same_day_timestamp_ok(
+            decision_at, holding_bar.get("trade_at"), trade_date):
+        return None
+    holding_at = _aware_iso8601(holding_bar.get("trade_at"))
+    target_at = _aware_iso8601(execution_at)
+    if holding_at is None or target_at is None:
+        return None
+    try:
+        if holding_at.astimezone(timezone.utc) > target_at.astimezone(timezone.utc):
+            return None
+        price = float(holding_bar.get("close"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return price if math.isfinite(price) and price > 0 else None
+
+
+def _latest_price_on_or_before(conn, code: str, date: str,
+                              strict: bool = False) -> float | None:
+    comparator = "<" if strict else "<="
     row = conn.execute(
-        "SELECT close FROM daily_bars WHERE code=? AND date<=? AND close IS NOT NULL "
-        "ORDER BY date DESC LIMIT 1", (code, date)).fetchone()
+        "SELECT close FROM daily_bars WHERE code=? AND date" + comparator +
+        "? AND close IS NOT NULL ORDER BY date DESC LIMIT 1", (code, date)).fetchone()
     return float(row["close"]) if row else None
 
 
 def _execution_equity(conn, trade_date: str, buy_code: str, buy_price: float,
-                      positions: dict[str, dict]) -> float:
-    """以现金 + 评估日以前可得市值估算执行时账户权益。"""
+                      positions: dict[str, dict], *, same_day: bool = False,
+                      bars: dict[str, dict] | None = None,
+                      decision_at: object = None,
+                      execution_at: object = None) -> float:
+    """以执行时可得市值估算权益；同日绝不消费当日日线收盘。"""
     cash = get_account(conn)["cash"]
     market_value = 0.0
+    bars = bars or {}
     for code, pos in positions.items():
-        price = buy_price if code == buy_code else _latest_price_on_or_before(
-            conn, code, trade_date)
+        if code == buy_code:
+            price = buy_price
+        else:
+            price = None
+            if same_day:
+                price = _holding_realtime_price(
+                    bars.get(code), decision_at, execution_at, trade_date)
+            if price is None:
+                # 同日日线没有可得时间戳，只能退回严格前日收盘或成本。
+                price = _latest_price_on_or_before(
+                    conn, code, trade_date, strict=same_day)
         if price is None:
             price = pos["avg_cost"]
         market_value += pos["shares"] * price
@@ -132,12 +187,16 @@ def _execution_equity(conn, trade_date: str, buy_code: str, buy_price: float,
 
 
 def _affordable_buy_shares(conn, code, price, planned, cost_kwargs,
-                           trade_date=None, max_position_weight=1.0):
+                           trade_date=None, max_position_weight=1.0, *,
+                           same_day: bool = False, bars: dict[str, dict] | None = None,
+                           decision_at: object = None, execution_at: object = None):
     """同时受现金、整手规则和执行时单票仓位上限约束。"""
     cash = get_account(conn)["cash"]
     positions = get_positions(conn)
     held_shares = positions.get(code, {}).get("shares", 0)
-    equity = _execution_equity(conn, trade_date, code, price, positions) \
+    equity = _execution_equity(
+        conn, trade_date, code, price, positions, same_day=same_day, bars=bars,
+        decision_at=decision_at, execution_at=execution_at) \
         if trade_date else cash + held_shares * price
     room = max_position_weight * equity - held_shares * price
 
@@ -203,6 +262,8 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                                    reason="无当日行情"))
                 continue
             is_st = bool(bar.get("is_st", 0))
+            stored_trade_at = _reliable_trade_at(
+                bar.get("trade_at"), o["decision_at"], trade_date)
             if o["side"] == "buy":
                 ok, price, reason = fill_check_buy(code, bar, is_st)
                 if not ok:
@@ -212,7 +273,9 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                     continue
                 shares = _affordable_buy_shares(
                     conn, code, price, o["planned_shares"], cost_kwargs,
-                    trade_date=trade_date, max_position_weight=max_position_weight)
+                    trade_date=trade_date, max_position_weight=max_position_weight,
+                    same_day=same_day, bars=bars, decision_at=o["decision_at"],
+                    execution_at=bar.get("trade_at"))
                 if shares <= 0:
                     action = _wait_or_expire(conn, o, expire_days, trade_date, "无法成交")
                     cash_only = _affordable_buy_shares(
@@ -226,7 +289,7 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                 record_buy(conn, code, trade_date, shares, price, costs)
                 _record_trade(conn, order_id, code, "buy", trade_date, price,
                               shares, costs, price_source,
-                              trade_at=bar.get("trade_at"))
+                              trade_at=stored_trade_at)
                 event = _finish_order(conn, order_id, code, "buy", trade_date,
                                       price, shares, costs)
                 events.append(event)
@@ -250,7 +313,7 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
             record_sell(conn, code, trade_date, shares, price, costs)
             _record_trade(conn, order_id, code, "sell", trade_date, price,
                           shares, costs, price_source,
-                          trade_at=bar.get("trade_at"))
+                          trade_at=stored_trade_at)
             event = _finish_order(conn, order_id, code, "sell", trade_date,
                                   price, shares, costs)
             events.append(event)
