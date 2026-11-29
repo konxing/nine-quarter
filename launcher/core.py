@@ -380,8 +380,13 @@ def python_deps_ok(py: Path) -> bool:
         return False
 
 
-def data_readiness(db_path: Path | str) -> dict:
-    """Read-only completion gate: latest-day coverage plus every benchmark index."""
+def data_readiness(db_path: Path | str, now: dt.datetime | None = None) -> dict:
+    """Read-only completion gate: latest completed-day coverage plus every index.
+
+    当天即使已经收盘，也可能还没发布或尚未调度更新；初始化门槛只要求
+    北京时间前一天及更早的最近一个交易日，避免凌晨/盘前把“今天”误判为
+    必须有数据而永远无法通过。
+    """
     db_path = Path(db_path)
     state = {
         "ready": False, "active": 0, "have": 0, "coverage": 0.0,
@@ -401,16 +406,19 @@ def data_readiness(db_path: Path | str) -> dict:
             if not active or not latest:
                 state["detail"] = "股票池或日线数据为空"
                 return state
-            today = dt.datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+            current = now or dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+            cutoff = (current.date() - dt.timedelta(days=1)).isoformat()
             expected = conn.execute(
                 "SELECT MAX(date) FROM trade_calendar "
-                "WHERE is_trading_day=1 AND date<=?", (today,)).fetchone()[0]
+                "WHERE is_trading_day=1 AND date<=?", (cutoff,)).fetchone()[0]
             state["expected_date"] = expected
             if not expected:
                 state["detail"] = "交易日历缺失，无法确认数据新鲜度"
                 return state
             if latest != expected:
-                state["detail"] = f"数据不是最新交易日：应为 {expected}，实际 {latest}"
+                state["detail"] = (
+                    f"数据不是最近已完成交易日：应为 {expected}，实际 {latest}"
+                    "（当天尚未收盘的数据不计入）")
                 return state
             have = conn.execute(
                 "SELECT COUNT(DISTINCT b.code) FROM daily_bars b "

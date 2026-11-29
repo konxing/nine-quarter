@@ -9,6 +9,31 @@ import pytest
 from launcher import make_icon
 
 
+class TestBuildEnvironment:
+    def test_uses_target_python_tcl_and_overrides_parent_app_paths(self, tmp_path):
+        import build_exe
+
+        (tmp_path / "tcl" / "tcl8.6").mkdir(parents=True)
+        (tmp_path / "tcl" / "tcl8.6" / "init.tcl").write_text("", encoding="utf-8")
+        (tmp_path / "tcl" / "tk8.6").mkdir(parents=True)
+        env = build_exe._tcl_environment(tmp_path, source={
+            "TCL_LIBRARY": r"C:\OtherApp\tcl", "TK_LIBRARY": r"C:\OtherApp\tk",
+            "PATH": "keep-me",
+        })
+        assert env["TCL_LIBRARY"] == str(tmp_path / "tcl" / "tcl8.6")
+        assert env["TK_LIBRARY"] == str(tmp_path / "tcl" / "tk8.6")
+        assert env["PATH"] == "keep-me"
+
+    def test_drops_injected_paths_when_target_has_no_tcl(self, tmp_path):
+        import build_exe
+
+        env = build_exe._tcl_environment(tmp_path, source={
+            "TCL_LIBRARY": r"C:\OtherApp\tcl", "TK_LIBRARY": r"C:\OtherApp\tk",
+        })
+        assert "TCL_LIBRARY" not in env
+        assert "TK_LIBRARY" not in env
+
+
 class TestIcon:
     def test_ico_contains_png_images(self, tmp_path):
         out = make_icon.build_icon(tmp_path / "icon.ico")

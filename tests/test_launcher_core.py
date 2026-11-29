@@ -2,6 +2,7 @@
 
 不触网、不真装依赖：子进程用当前解释器执行无害命令，网络用假响应替换。
 """
+import datetime as dt
 import json
 import socket
 import sqlite3
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -152,7 +154,51 @@ class TestDetect:
         c.close()
         state = core.data_readiness(db)
         assert state["ready"] is False
-        assert "最新" in state["detail"]
+        assert "交易日" in state["detail"]
+
+    def _seed_calendar_readiness(self, root, bar_date, trading_days):
+        db = _seed_data_db(root, have=10)
+        c = sqlite3.connect(db)
+        c.execute("UPDATE daily_bars SET date=?", (bar_date,))
+        c.execute("UPDATE index_bars SET date=?", (bar_date,))
+        c.executemany("INSERT OR REPLACE INTO trade_calendar VALUES (?,1)",
+                      [(day,) for day in trading_days])
+        c.commit()
+        c.close()
+        return db
+
+    def test_monday_before_open_expects_friday_not_monday(self, root):
+        # 2026-11-30 01:50 北京时间：周一尚未开盘，最近已完成交易日是周五。
+        now = dt.datetime(2026, 11, 30, 1, 50, tzinfo=ZoneInfo("Asia/Shanghai"))
+        db = self._seed_calendar_readiness(
+            root, "2026-11-27", ["2026-11-27", "2026-11-30"])
+        state = core.data_readiness(db, now=now)
+        assert state["expected_date"] == "2026-11-27"
+        assert state["ready"] is True
+
+    def test_tuesday_requires_completed_monday_data(self, root):
+        db = self._seed_calendar_readiness(
+            root, "2026-11-27", ["2026-11-27", "2026-11-30"])
+        tuesday = dt.datetime(2026, 12, 1, 9, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        state = core.data_readiness(db, now=tuesday)
+        assert state["expected_date"] == "2026-11-30"
+        assert state["ready"] is False
+        assert "2026-11-30" in state["detail"]
+
+        c = sqlite3.connect(db)
+        c.execute("UPDATE daily_bars SET date='2026-11-30'")
+        c.execute("UPDATE index_bars SET date='2026-11-30'")
+        c.commit()
+        c.close()
+        assert core.data_readiness(db, now=tuesday)["ready"] is True
+
+    def test_weekend_expects_friday(self, root):
+        db = self._seed_calendar_readiness(
+            root, "2026-11-27", ["2026-11-27", "2026-11-30"])
+        sunday = dt.datetime(2026, 11, 29, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        state = core.data_readiness(db, now=sunday)
+        assert state["expected_date"] == "2026-11-27"
+        assert state["ready"] is True
 
     def test_detect_reports_data_readiness(self, root):
         _seed_data_db(root, have=8)
