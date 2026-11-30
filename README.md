@@ -115,7 +115,7 @@ git clone https://github.com/konxing/nine-quarter.git
 
 然后**双击 `build.bat`，再双击 `nine-quarter.exe`**，跟着引导走完即可。就这两步。
 
-仓库里不含 `.venv`、`node_modules`、数据库、日志、报告、`.env`、`.build-state.json` 和 EXE（都在 `.gitignore` 里）：`build.bat` 负责检测/安装前置环境、增量构建并打包，启动器引导负责回填数据与配置 AI。
+仓库根目录附带 Windows 启动器 `nine-quarter.exe`。`.venv`、`node_modules`、数据库、日志、报告、`.env` 和 `.build-state.json` 由各设备在本地保存。`build.bat` 负责检测和安装前置环境、增量构建并打包，启动器引导负责回填数据与配置 AI。
 
 > macOS/Linux：`build.bat`/EXE 仅面向 Windows。其它平台手动执行 `python -m venv .venv`、`.venv/bin/python -m pip install -r requirements.txt`、`cd frontend && npm ci && npm run build`，再分别运行 `.venv/bin/python -m backend.cli serve --port 8000` 与 `npm run start`。
 
