@@ -61,6 +61,26 @@ class TestPrescreenPipeline:
         assert res["market_env"]["regime"] in ("strong", "neutral", "weak")
         assert res["run_date"] == expected
 
+    def test_chinext_filtered_until_assets_threshold(self, conn):
+        main = make_bars(daily_ret=0.02, amount=2e8, code="sh.600000")
+        chinext = make_bars(daily_ret=0.02, amount=2e8, code="sz.300750")
+        seed(conn, "sh.600000", "主板股", main, industry="银行")
+        seed(conn, "sz.300750", "创业板股", chinext, industry="电池")
+        idx = make_bars(daily_ret=0.005, code="sh.000300")
+        seed_index(conn, idx)
+        expected = main[-1]["date"]
+
+        blocked = run_prescreen(conn, expected, prescreen_count=30,
+                                index_code="sh.000300", allow_chinext=False)
+        blocked_codes = [c["code"] for c in blocked["candidates"]]
+        assert "sh.600000" in blocked_codes
+        assert "sz.300750" not in blocked_codes
+
+        allowed = run_prescreen(conn, expected, prescreen_count=30,
+                                index_code="sh.000300", allow_chinext=True)
+        allowed_codes = [c["code"] for c in allowed["candidates"]]
+        assert "sz.300750" in allowed_codes
+
     def test_empty_universe(self, conn):
         idx = make_bars(daily_ret=0.0, code="sh.000300")
         seed_index(conn, idx)

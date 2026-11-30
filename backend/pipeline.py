@@ -222,7 +222,8 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
         bars_today = _bars_on(conn, target, pending_codes)
         fill_events = process_pending_orders(
             conn, target, bars_today, cfg.order_expire_days, _cost_kwargs(cfg),
-            max_position_weight=cfg.max_position_weight)
+            max_position_weight=cfg.max_position_weight,
+            chinext_min_assets=cfg.chinext_min_assets)
 
         # 3 收盘估值
         held = list(get_positions(conn).keys())
@@ -234,7 +235,8 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
         screen = run_prescreen(
             conn, target, prescreen_count=cfg.prescreen_count,
             min_history=cfg.min_history_bars, min_avg_amount=cfg.min_avg_amount_20d,
-            min_price=cfg.min_price, exclude_st=cfg.exclude_st)
+            min_price=cfg.min_price, exclude_st=cfg.exclude_st,
+            allow_chinext=snap["total_assets"] >= cfg.chinext_min_assets)
         _save_screen(conn, screen)
         cand_codes = [c["code"] for c in screen["candidates"]]
 
@@ -296,7 +298,8 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
                 held_value = (held["shares"] * (prices.get(p["code"]) or held["avg_cost"])
                               if held else 0.0)
                 plan = plan_buy(p, snap["total_assets"], acc["cash"],
-                                cfg.max_position_weight, held_value=held_value)
+                                cfg.max_position_weight, held_value=held_value,
+                                chinext_min_assets=cfg.chinext_min_assets)
                 if plan:
                     oid = create_order(conn, target, plan["code"], plan["name"], "buy",
                                        plan["target_weight"], plan["planned_shares"],
@@ -429,10 +432,16 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
         quote_at = (now or dt.datetime.now(ZoneInfo("Asia/Shanghai"))).isoformat()
         for bar in bars.values():
             bar["trade_at"] = quote_at
+        cash = get_account(conn)["cash"]
+        account_assets = cash + sum(
+            pos["shares"] * prices.get(code, pos["avg_cost"])
+            for code, pos in get_positions(conn).items())
         events = process_pending_orders(
             conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
             price_source="realtime_snapshot",
-            max_position_weight=cfg.max_position_weight)
+            max_position_weight=cfg.max_position_weight,
+            chinext_min_assets=cfg.chinext_min_assets,
+            account_total_assets=account_assets)
         fills = [e for e in events if e.get("action") == "filled"]
         snap = mark_to_market(conn, today, prices)
         log.info("盘中快照执行 %s：成交%d 笔/尝试%d 笔，快照%d 只，缺失%d 只",
@@ -491,7 +500,8 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
         events = process_pending_orders(
             conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
             price_source="realtime_snapshot",
-            max_position_weight=cfg.max_position_weight)
+            max_position_weight=cfg.max_position_weight,
+            chinext_min_assets=cfg.chinext_min_assets)
         log.info("上午撮合 %s：%d 笔", today, len(events))
 
         # 订单已成功落库后才刷新行情信息；其失败绝不回滚订单，也绝不伪报成功掩盖订单失败。

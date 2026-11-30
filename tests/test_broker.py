@@ -74,6 +74,24 @@ class TestNoLookahead:
         assert _status(conn, oid) == "pending"
 
 
+class TestChiNextPermission:
+    def test_pending_chinext_buy_cancelled_below_threshold(self, conn):
+        oid = _order(conn, code="sz.300750")
+        events = process_pending_orders(
+            conn, "2026-11-10", {"sz.300750": _bar()})
+        assert _status(conn, oid) == "cancelled"
+        assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 0
+        assert events[0]["action"] == "cancelled"
+        assert "创业板" in events[0]["reason"]
+
+    def test_pending_chinext_buy_fills_at_threshold(self, conn):
+        conn.execute("UPDATE account SET cash=500000 WHERE id=1")
+        conn.commit()
+        oid = _order(conn, code="sz.300750")
+        process_pending_orders(conn, "2026-11-10", {"sz.300750": _bar()})
+        assert _status(conn, oid) == "filled"
+
+
 class TestBuyFill:
     def test_next_day_fills_at_open(self, conn):
         oid = _order(conn)

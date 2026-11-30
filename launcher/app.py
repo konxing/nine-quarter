@@ -401,7 +401,20 @@ class App(tk.Tk):
                 return -1
             log("构建前端生产版本（npm run build）…")
             return core.build_frontend(self.root_dir, log, stop)
-        self._run("环境准备", job, lambda rc: self._goto(1) if rc == 0 else None)
+        self._run("环境准备", job, self._after_env)
+
+    def _after_env(self, rc):
+        if rc != 0:
+            return
+
+        def work():
+            st = core.detect(self.root_dir)
+
+            def apply():
+                self._status = st
+                self._goto(self._first_incomplete(st))
+            self._ui_call(apply)
+        threading.Thread(target=work, daemon=True).start()
 
     def _task_data(self):
         def job(log, stop):

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import locale
 import os
@@ -223,8 +224,49 @@ def release_version(root: Path) -> str:
         return "unknown"
 
 
+_FRONTEND_SOURCE_GLOBS = (
+    "app/**/*",
+    "components/**/*",
+    "lib/**/*",
+    "public/**/*",
+    "package.json",
+    "package-lock.json",
+    "next.config.mjs",
+    "next-env.d.ts",
+    "tsconfig.json",
+)
+_FRONTEND_SOURCE_STAMP = Path(".next") / "nine-quarter-source.sha256"
+
+
+def frontend_source_fingerprint(root: Path) -> str:
+    frontend = Path(root) / "frontend"
+    files: list[Path] = []
+    for pattern in _FRONTEND_SOURCE_GLOBS:
+        files.extend(path for path in frontend.glob(pattern) if path.is_file())
+    digest = hashlib.sha256()
+    for path in sorted(set(files), key=lambda item: item.relative_to(frontend).as_posix()):
+        digest.update(path.relative_to(frontend).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def write_frontend_build_stamp(root: Path) -> None:
+    stamp = Path(root) / "frontend" / _FRONTEND_SOURCE_STAMP
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(frontend_source_fingerprint(root), encoding="utf-8")
+
+
 def frontend_built(root: Path) -> bool:
-    return (Path(root) / "frontend" / ".next" / "BUILD_ID").is_file()
+    frontend = Path(root) / "frontend"
+    if not (frontend / ".next" / "BUILD_ID").is_file():
+        return False
+    stamp = frontend / _FRONTEND_SOURCE_STAMP
+    try:
+        return stamp.read_text(encoding="utf-8").strip() == frontend_source_fingerprint(root)
+    except OSError:
+        return False
 
 
 def http_json(url: str, timeout: float = 2) -> dict:
@@ -623,7 +665,15 @@ def build_frontend(root: Path, log, stop=None) -> int:
     if npm is None:
         log("未找到 npm，请先安装 Node.js。")
         return -1
-    return run_step([npm, "run", "build"], Path(root) / "frontend", log, stop)
+    rc = run_step([npm, "run", "build"], Path(root) / "frontend", log, stop)
+    if rc != 0:
+        return rc
+    try:
+        write_frontend_build_stamp(root)
+    except OSError as exc:
+        log(f"前端构建完成，但写入构建标记失败：{exc}")
+        return -1
+    return 0
 
 
 def init_database(root: Path, log, stop=None) -> int:
@@ -688,6 +738,8 @@ def start_backend(root: Path, log_path: Path):
 
 def start_frontend(root: Path, log_path: Path):
     if not frontend_built(root):
+        if (Path(root) / "frontend" / ".next" / "BUILD_ID").is_file():
+            raise RuntimeError("前端源码已更新，现有生产构建已过期，请重新完成环境准备")
         raise RuntimeError("缺少前端生产构建 .next/BUILD_ID，请先完成环境准备")
     npm = npm_executable()
     if not npm:

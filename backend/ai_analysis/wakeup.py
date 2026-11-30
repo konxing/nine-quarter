@@ -45,6 +45,7 @@ from ..runtime.provenance import canonical_json
 from ..simulation.account import eligible_shares, get_account, get_positions
 from ..simulation.broker import create_order, process_pending_orders
 from ..simulation.planning import plan_buy, plan_sell
+from ..simulation.rules import chinext_buy_block_reason
 from .client import AIClient, AIError
 from .prompts import WAKEUP_PROMPT_VERSION, WAKEUP_SYSTEM
 
@@ -824,6 +825,11 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                     if code not in bars:
                         continue
                     if action["action"] == "buy":
+                        blocked = chinext_buy_block_reason(
+                            code, equity, cfg.chinext_min_assets)
+                        if blocked:
+                            rejected.append(f"{code} buy：{blocked}")
+                            continue
                         held_value = (positions.get(code, {}).get("shares", 0)
                                       * bars[code]["open"])
                         plan = plan_buy(
@@ -832,7 +838,8 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                              "ref_price": bars[code]["open"],
                              "reason": action["reason"]},
                             equity, cash, cfg.max_position_weight,
-                            held_value=held_value)
+                            held_value=held_value,
+                            chinext_min_assets=cfg.chinext_min_assets)
                         if plan is None:
                             rejected.append(f"{code} buy：无法生成买入计划")
                             continue
@@ -860,7 +867,9 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                 events = process_pending_orders(
                     conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
                     price_source="realtime_snapshot",
-                    max_position_weight=cfg.max_position_weight)
+                    max_position_weight=cfg.max_position_weight,
+                    chinext_min_assets=cfg.chinext_min_assets,
+                    account_total_assets=equity)
 
                 error_note = "；".join(rejected)[:2000]
                 next_source = "fallback" if fallback else "wakeup"

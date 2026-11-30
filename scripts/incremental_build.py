@@ -221,6 +221,39 @@ def _valid_build_id(root: Path) -> bool:
         return False
 
 
+_LAUNCHER_FRONTEND_GLOBS = (
+    "app/**/*",
+    "components/**/*",
+    "lib/**/*",
+    "public/**/*",
+    "package.json",
+    "package-lock.json",
+    "next.config.mjs",
+    "next-env.d.ts",
+    "tsconfig.json",
+)
+
+
+def _frontend_source_fingerprint(root: Path) -> str:
+    frontend = root / "frontend"
+    files: list[Path] = []
+    for pattern in _LAUNCHER_FRONTEND_GLOBS:
+        files.extend(path for path in frontend.glob(pattern) if path.is_file())
+    digest = hashlib.sha256()
+    for path in sorted(set(files), key=lambda item: item.relative_to(frontend).as_posix()):
+        digest.update(path.relative_to(frontend).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _write_frontend_source_stamp(root: Path) -> None:
+    stamp = root / "frontend" / ".next" / "nine-quarter-source.sha256"
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(_frontend_source_fingerprint(root), encoding="utf-8")
+
+
 def _valid_executable(path: Path) -> bool:
     """Reject header-only images and require a bounded executable entry point."""
     try:
@@ -718,6 +751,8 @@ def run_build(root: Path, force: bool = False) -> int:
     artifacts = _artifacts(root)
     planned = plan_steps(successful_hashes, hashes, artifacts, force=force)
     _print_plan(successful_hashes, hashes, artifacts, planned, force)
+    if "frontend_build" not in planned and _valid_build_id(root / "frontend"):
+        _write_frontend_source_stamp(root)
     if not planned:
         print("Build is up to date.", flush=True)
         return 0
@@ -779,6 +814,12 @@ def run_build(root: Path, force: bool = False) -> int:
         if not _step_postcondition(step, root):
             print(f"ERROR: {step} exited zero but its required output or dependency state is invalid.", file=sys.stderr, flush=True)
             return 1
+        if step == "frontend_build":
+            try:
+                _write_frontend_source_stamp(root)
+            except OSError as exc:
+                print(f"ERROR: could not write frontend source stamp: {exc}", file=sys.stderr, flush=True)
+                return 1
 
         state["steps"][step] = {
             "sha256": hashes[step],

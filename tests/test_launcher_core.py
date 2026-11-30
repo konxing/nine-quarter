@@ -76,8 +76,23 @@ class TestDetect:
         build = root / "frontend" / ".next" / "BUILD_ID"
         build.parent.mkdir(parents=True)
         build.write_text("test-build", encoding="utf-8")
+        core.write_frontend_build_stamp(root)
         assert core.frontend_built(root) is True
         assert core.detect(root).frontend_build is True
+
+    def test_frontend_source_change_invalidates_build(self, root):
+        build = root / "frontend" / ".next" / "BUILD_ID"
+        build.parent.mkdir(parents=True)
+        build.write_text("test-build", encoding="utf-8")
+        page = root / "frontend" / "app" / "page.tsx"
+        page.parent.mkdir(parents=True)
+        page.write_text("old", encoding="utf-8")
+        core.write_frontend_build_stamp(root)
+        assert core.frontend_built(root) is True
+
+        page.write_text("new", encoding="utf-8")
+        assert core.frontend_built(root) is False
+        assert core.detect(root).frontend_build is False
 
     def test_missing_frontend_build_requires_setup(self, root, monkeypatch):
         monkeypatch.setattr(core, "python_deps_ok", lambda py: True)
@@ -414,6 +429,7 @@ class TestProcessWiring:
         assert core.build_frontend(root, lambda message: None) == 0
         assert captured["cmd"] == ["C:/node/npm.cmd", "run", "build"]
         assert captured["cwd"] == root / "frontend"
+        assert (root / "frontend" / ".next" / "nine-quarter-source.sha256").is_file()
 
     def test_frontend_command_runs_production_server(self, root, monkeypatch):
         captured = {}
@@ -430,6 +446,7 @@ class TestProcessWiring:
         build = root / "frontend" / ".next" / "BUILD_ID"
         build.parent.mkdir(parents=True)
         build.write_text("build", encoding="utf-8")
+        core.write_frontend_build_stamp(root)
         monkeypatch.setattr(core.subprocess, "Popen", FakePopen)
         monkeypatch.setattr(core.shutil, "which", lambda name: "C:/node/npm.cmd")
         core.start_frontend(root, log_path=root / "f.log")
@@ -439,6 +456,18 @@ class TestProcessWiring:
 
     def test_frontend_start_requires_production_build(self, root):
         with pytest.raises(RuntimeError, match="BUILD_ID"):
+            core.start_frontend(root, log_path=root / "f.log")
+
+    def test_frontend_start_rejects_stale_build(self, root):
+        build = root / "frontend" / ".next" / "BUILD_ID"
+        build.parent.mkdir(parents=True)
+        build.write_text("build", encoding="utf-8")
+        (root / "frontend" / "app").mkdir()
+        page = root / "frontend" / "app" / "page.tsx"
+        page.write_text("old", encoding="utf-8")
+        core.write_frontend_build_stamp(root)
+        page.write_text("new", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="已过期"):
             core.start_frontend(root, log_path=root / "f.log")
 
 

@@ -44,6 +44,29 @@ class TestPlanBuy:
         p = plan_buy(pick, 100000, 100000, 0.20)
         assert p is None
 
+    def test_chinext_blocked_below_500k(self):
+        pick = {"code": "sz.300750", "name": "宁德", "suggested_weight": 0.10,
+                "ref_price": 10.0, "reason": "看好"}
+        assert plan_buy(pick, total_assets=499999, cash=499999,
+                        max_weight=0.20) is None
+
+    def test_chinext_allowed_at_500k(self):
+        pick = {"code": "sz.300750", "name": "宁德", "suggested_weight": 0.10,
+                "ref_price": 10.0, "reason": "看好"}
+        p = plan_buy(pick, total_assets=500000, cash=500000, max_weight=0.20)
+        assert p is not None
+        assert p["planned_shares"] == 5000
+
+    def test_chinext_301_blocked(self):
+        pick = {"code": "sz.301001", "name": "创业板", "suggested_weight": 0.10,
+                "ref_price": 10.0, "reason": "看好"}
+        assert plan_buy(pick, 100000, 100000, 0.20) is None
+
+    def test_main_board_allowed_below_500k(self):
+        pick = {"code": "sh.600000", "name": "浦发", "suggested_weight": 0.10,
+                "ref_price": 10.0, "reason": "看好"}
+        assert plan_buy(pick, 100000, 100000, 0.20) is not None
+
     def test_zero_weight_returns_none(self):
         pick = {"code": "sh.600000", "name": "x", "suggested_weight": 0.0,
                 "ref_price": 10.0, "reason": "r"}

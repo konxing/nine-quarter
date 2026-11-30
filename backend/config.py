@@ -46,6 +46,8 @@ class Settings:
     initial_capital: float = field(default_factory=lambda: _f("INITIAL_CAPITAL", 100000))
     max_position_weight: float = field(default_factory=lambda: _f("MAX_POSITION_WEIGHT", 0.20))
     order_expire_days: int = field(default_factory=lambda: _i("ORDER_EXPIRE_DAYS", 3))
+    chinext_min_assets: float = field(
+        default_factory=lambda: _f("CHINEXT_MIN_ASSETS", 500000))
 
     # 初筛
     prescreen_count: int = field(default_factory=lambda: _i("PRESCREEN_COUNT", 30))

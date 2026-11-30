@@ -14,7 +14,9 @@ from zoneinfo import ZoneInfo
 from ..db import transaction
 from .account import eligible_shares, get_account, get_positions, record_buy, record_sell
 from .rules import (
+    CHINEXT_MIN_ASSETS_DEFAULT,
     _code_num,
+    chinext_buy_block_reason,
     fill_check_buy,
     fill_check_sell,
     round_buy_shares,
@@ -236,11 +238,23 @@ def _finish_order(conn, order_id, code, side, trade_date, price, shares, costs):
                 price=price, shares=shares)
 
 
+def _total_assets_for_permission(conn, override: float | None) -> float:
+    if override is not None:
+        return float(override)
+    row = conn.execute(
+        "SELECT total_assets FROM account_daily ORDER BY date DESC LIMIT 1").fetchone()
+    if row is not None and row["total_assets"] is not None:
+        return float(row["total_assets"])
+    return float(get_account(conn)["cash"])
+
+
 def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                            bars: dict[str, dict], expire_days: int = 3,
                            cost_kwargs: dict | None = None,
                            price_source: str = "daily_open",
-                           max_position_weight: float = 1.0) -> list[dict]:
+                           max_position_weight: float = 1.0,
+                           chinext_min_assets: float = CHINEXT_MIN_ASSETS_DEFAULT,
+                           account_total_assets: float | None = None) -> list[dict]:
     """逐单原子处理 pending 订单，bars 必须是撮合日真实可得行情。"""
     cost_kwargs = cost_kwargs or {}
     order_ids = [r["id"] for r in conn.execute(
@@ -276,6 +290,19 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
             stored_trade_at = _reliable_trade_at(
                 bar.get("trade_at"), o["decision_at"], trade_date)
             if o["side"] == "buy":
+                blocked = chinext_buy_block_reason(
+                    code, _total_assets_for_permission(conn, account_total_assets),
+                    chinext_min_assets)
+                if blocked:
+                    original = o["reason"] or ""
+                    reason = f"系统拦截：{blocked}" + (f"；原计划：{original}" if original else "")
+                    conn.execute(
+                        "UPDATE orders SET status='cancelled', reason=?, "
+                        "updated_at=datetime('now') WHERE id=? AND status='processing'",
+                        (reason, order_id))
+                    events.append(dict(order_id=order_id, code=code,
+                                       action="cancelled", reason=blocked))
+                    continue
                 ok, price, reason = fill_check_buy(code, bar, is_st)
                 if not ok:
                     action = _wait_or_expire(conn, o, expire_days, trade_date, reason)
