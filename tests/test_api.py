@@ -109,6 +109,46 @@ class TestAPI:
         assert data["schema_version"] == 5
         assert data["missing_decision_dates"] == ["2026-11-10"]
 
+    def test_wakeups_lists_schedule_and_latest_run(self, client):
+        conn = connect(settings.db_path)
+        conn.executescript("""
+            INSERT INTO ai_wakeups(id,scheduled_at,status,source,reason,last_error,
+                created_at,completed_at)
+                VALUES (1,'2026-11-30T14:00:00+08:00','pending','daily_review','AI 自排 14:00 复盘','','now','');
+            INSERT INTO ai_wakeups(id,scheduled_at,status,source,reason,last_error,
+                created_at,completed_at)
+                VALUES (2,'2026-11-30T13:00:00+08:00','completed','wakeup','50 分钟后复盘','','now','2026-11-30T13:05:00+08:00');
+            INSERT INTO ai_review_runs(id,wakeup_id,run_at,trigger,input_json,input_sha256,
+                raw_output,output_sha256,status,error,next_review_at,created_at)
+                VALUES (1,2,'2026-11-30T13:05:00+08:00','wakeup','{}','h1','{}','h2',
+                    'ok','','2026-11-30T14:00:00+08:00','now');
+        """)
+        conn.commit()
+        conn.close()
+
+        data = client.get("/api/wakeups").json()
+        assert len(data["wakeups"]) == 2
+        assert data["wakeups"][0]["id"] == 2  # 按 id 倒序
+        assert data["wakeups"][0]["status"] == "completed"
+        assert data["wakeups"][0]["latest_run"]["status"] == "ok"
+        assert data["wakeups"][0]["latest_run"]["next_review_at"] == "2026-11-30T14:00:00+08:00"
+        assert data["wakeups"][1]["id"] == 1
+        assert data["wakeups"][1]["latest_run"] is None
+
+    def test_wakeups_empty_list(self, client):
+        assert client.get("/api/wakeups").json() == {"wakeups": []}
+
+    def test_wakeups_limit(self, client):
+        conn = connect(settings.db_path)
+        conn.executemany(
+            "INSERT INTO ai_wakeups(scheduled_at,status,source,reason,last_error,"
+            "created_at,completed_at) VALUES ('2026-11-30T10:00:00+08:00','pending',?,?,?,?,?)",
+            [("wakeup", f"计划 {i}", "", "now", "") for i in range(3)])
+        conn.commit()
+        conn.close()
+        data = client.get("/api/wakeups?limit=2").json()
+        assert len(data["wakeups"]) == 2
+
     def test_history_returns_corresponding_review_date(self, client):
         conn = connect(settings.db_path)
         conn.execute(

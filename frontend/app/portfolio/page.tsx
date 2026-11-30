@@ -6,10 +6,12 @@ import {
   getAccount,
   getOrders,
   getTrades,
+  getWakeups,
   type AccountResponse,
   type AccountSnapshot,
   type AIReviewRun,
   type AIWakeup,
+  type AIWakeupSchedule,
   type Order,
   type Position,
   type Trade,
@@ -34,19 +36,22 @@ interface PortfolioData {
   account: AccountResponse | null; // 账户未初始化时为 null（后端 404）
   orders: Order[];
   trades: Trade[];
+  wakeups: AIWakeupSchedule[];
 }
 
 export default function PortfolioPage() {
   const { data, loading, error } = useApi<PortfolioData>(async () => {
-    const [account, ordersRes, tradesRes] = await Promise.all([
+    const [account, ordersRes, tradesRes, wakeupsRes] = await Promise.all([
       getAccount().catch((e: unknown) => {
         if (e instanceof ApiError && e.status === 404) return null;
         throw e;
       }),
       getOrders(undefined, 100),
       getTrades(100),
+      getWakeups(50),
     ]);
-    return { account, orders: ordersRes.orders, trades: tradesRes.trades };
+    return { account, orders: ordersRes.orders, trades: tradesRes.trades,
+             wakeups: wakeupsRes.wakeups };
   }, []);
 
   const snapshots = sortSnapshots(data?.account?.snapshots ?? []);
@@ -120,6 +125,8 @@ export default function PortfolioPage() {
                 wakeup={data.account.next_ai_wakeup}
                 review={data.account.latest_ai_review}
               />
+
+              <WakeupScheduleCard wakeups={data.wakeups} />
 
               <div className="card">
                 <h2>当前持仓</h2>
@@ -792,6 +799,66 @@ function AIWakeupCard({
           )}
         </section>
       </div>
+    </div>
+  );
+}
+
+/** AI 自调度唤醒排表：展示 AI 自己安排的所有唤醒时间与执行结果。 */
+function WakeupScheduleCard({ wakeups }: { wakeups: AIWakeupSchedule[] }) {
+  return (
+    <div className="card ai-wakeup-card">
+      <div className="card-heading-row">
+        <h2>AI 唤醒排表</h2>
+        <span className="hint">AI 自主安排的下次唤醒时间与最近执行结果</span>
+      </div>
+      {wakeups.length === 0 ? (
+        <p className="hint wakeup-empty">暂无唤醒计划</p>
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>计划时间（北京时间）</th>
+                <th>状态</th>
+                <th>来源</th>
+                <th>计划原因</th>
+                <th>最近执行</th>
+                <th>最近错误</th>
+              </tr>
+            </thead>
+            <tbody>
+              {wakeups.map((w) => {
+                const run = w.latest_run;
+                const status = run?.status ?? w.status;
+                const next = run?.next_review_at ?? null;
+                return (
+                  <tr key={w.id}>
+                    <td>{w.id}</td>
+                    <td>{formatBeijingTime(w.scheduled_at)}</td>
+                    <td>
+                      <span className={`badge ${wakeupBadgeClass(status)}`}>
+                        {trRunStatus(status)}
+                      </span>
+                    </td>
+                    <td>{trWakeupSource(w.source)}</td>
+                    <td className="cell-comment" title={w.reason ?? undefined}>
+                      {w.reason || DASH}
+                    </td>
+                    <td>
+                      {run ? formatBeijingTime(run.run_at) : DASH}
+                      {next ? `（建议下次 ${formatBeijingTime(next)}）` : ""}
+                    </td>
+                    <td className="cell-comment" title={run?.error ?? w.last_error ?? undefined}>
+                      {run?.error || w.last_error || DASH}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

@@ -379,6 +379,79 @@ def _morning_industry_limit(cfg: Settings) -> int:
     return max(0, min(MORNING_INDUSTRY_LIMIT_MAX, value))
 
 
+def run_intraday(conn: sqlite3.Connection, cfg: Settings,
+                 today: str | None = None,
+                 now: dt.datetime | None = None) -> dict:
+    """盘中快照执行：不依赖当日完整日线，用实时快照撮合挂单并刷新估值。
+
+    与 run_daily 的区别：run_daily 是盘后完整流程，强制当日日线已发布；
+    本函数只用于盘中手动触发，行情来源是 AKShare 实时快照。拿不到快照的
+    代码记录为 missing，绝不伪造价格。快照时间统一取抓取完成后的
+    Asia/Shanghai 时间，同日订单仍需 trade_at > decision_at。
+    """
+    from .data_sources.akshare_source import fetch_realtime
+    today = today or beijing_today()
+    cfg.ensure_dirs()
+    ensure_account(conn, cfg.initial_capital)
+    try:
+        if not is_trading_day(conn, today):
+            return {"status": "skipped", "reason": "非交易日", "date": today}
+    except ValueError:
+        return {"status": "skipped", "reason": "日历未覆盖", "date": today}
+    owner = uuid.uuid4().hex
+    if not acquire_job(conn, "intraday", today, owner):
+        return {"status": "skipped", "reason": "任务正在运行", "date": today}
+    heartbeat = JobHeartbeat(database_path(conn), "intraday", today, owner).start()
+    try:
+        ensure_job_owner(conn, "intraday", today, owner)
+        pending_codes = {r["code"] for r in conn.execute(
+            "SELECT DISTINCT code FROM orders WHERE status='pending'")}
+        codes = sorted(pending_codes | set(get_positions(conn)))
+        bars: dict[str, dict] = {}
+        prices: dict[str, float] = {}
+        missing: list[str] = []
+        for code in codes:
+            rt = fetch_realtime(code)
+            latest = rt.get("latest") if rt else None
+            preclose = rt.get("preclose") if rt else None
+            if latest is None or preclose is None:
+                missing.append(code)
+                continue
+            latest = float(latest)
+            high = float(rt.get("high") or latest)
+            low = float(rt.get("low") or latest)
+            bars[code] = {
+                "open": latest, "high": max(high, latest), "low": min(low, latest),
+                "close": latest, "preclose": float(preclose), "volume": 1,
+                "trade_status": 1, "is_st": 0,
+            }
+            prices[code] = latest
+        quote_at = (now or dt.datetime.now(ZoneInfo("Asia/Shanghai"))).isoformat()
+        for bar in bars.values():
+            bar["trade_at"] = quote_at
+        events = process_pending_orders(
+            conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
+            price_source="realtime_snapshot",
+            max_position_weight=cfg.max_position_weight)
+        fills = [e for e in events if e.get("action") == "filled"]
+        snap = mark_to_market(conn, today, prices)
+        log.info("盘中快照执行 %s：成交%d 笔/尝试%d 笔，快照%d 只，缺失%d 只",
+                 today, len(fills), len(events), len(bars), len(missing))
+        message = (f"fills={len(fills)} attempts={len(events)} quotes={len(bars)} "
+                   f"missing={len(missing)}")
+        finish_job(conn, "intraday", today, owner, "success", message)
+        return {"status": "success", "date": today, "fills": len(fills),
+                "attempts": len(events), "quotes": len(bars),
+                "missing_quotes": missing, "quote_at": quote_at,
+                "total_assets": snap["total_assets"]}
+    except Exception as e:
+        _finish_leased_job(conn, "intraday", today, owner, "failed", str(e))
+        log.exception("盘中快照执行失败 %s", today)
+        raise
+    finally:
+        heartbeat.stop()
+
+
 def run_morning(conn: sqlite3.Connection, cfg: Settings,
                 today: str | None = None) -> dict:
     """上午按实时可得价格处理昨日订单，随后刷新市值与缺失行业。

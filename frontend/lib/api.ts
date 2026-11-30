@@ -233,6 +233,27 @@ export interface AccountResponse {
 
 export const getAccount = () => get<AccountResponse>("/api/account");
 
+/* ---------- /api/wakeups ---------- */
+
+export interface AIWakeupRunSummary {
+  id: number;
+  run_at: string;
+  status: string;
+  error: string | null;
+  next_review_at: string | null;
+}
+
+export interface AIWakeupSchedule extends AIWakeup {
+  latest_run: AIWakeupRunSummary | null;
+}
+
+export interface WakeupsResponse {
+  wakeups: AIWakeupSchedule[];
+}
+
+export const getWakeups = (limit = 50) =>
+  get<WakeupsResponse>(`/api/wakeups?limit=${limit}`);
+
 /* ---------- /api/orders ---------- */
 
 export interface Order {

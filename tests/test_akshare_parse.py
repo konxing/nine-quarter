@@ -23,6 +23,44 @@ class TestGlobalNews:
         assert rows[0]["url"] == "https://example.com/a"
         assert rows[0]["publish_time"] == "2026-11-10 08:00:00"
 
+    def test_mapping_new_columns(self):
+        """AKShare 1.20.41 更名后返回 内容 等列，也需正常解析。"""
+        df = pd.DataFrame([{
+            "标题": "央行降准", "内容": "释放流动性", "发布时间": "2026-11-10 08:00:00",
+            "链接": "https://example.com/a",
+        }])
+        rows = rows_from_global(df)
+        assert rows[0]["title"] == "央行降准"
+        assert rows[0]["summary"] == "释放流动性"
+
+    def test_fetch_prefers_renamed_interface(self, monkeypatch):
+        import akshare as ak
+        from backend.data_sources import akshare_source
+
+        df = pd.DataFrame([{
+            "标题": "新接口快讯", "内容": "内容", "发布时间": "2026-11-10 08:00:00",
+            "链接": "https://example.com/new",
+        }])
+        monkeypatch.setattr(ak, "stock_news_global_em", lambda: df, raising=False)
+        monkeypatch.setattr(ak, "stock_info_global_em",
+                            lambda: (_ for _ in ()).throw(AssertionError("旧接口不应调用")),
+                            raising=False)
+        rows = akshare_source.fetch_global_news()
+        assert rows[0]["title"] == "新接口快讯"
+
+    def test_fetch_falls_back_to_old_interface(self, monkeypatch):
+        import akshare as ak
+        from backend.data_sources import akshare_source
+
+        df = pd.DataFrame([{
+            "标题": "旧接口快讯", "摘要": "内容", "发布时间": "2026-11-10 08:00:00",
+            "链接": "https://example.com/old",
+        }])
+        monkeypatch.delattr(ak, "stock_news_global_em", raising=False)
+        monkeypatch.setattr(ak, "stock_info_global_em", lambda: df, raising=False)
+        rows = akshare_source.fetch_global_news()
+        assert rows[0]["title"] == "旧接口快讯"
+
 
 class TestStockNews:
     def test_mapping(self):

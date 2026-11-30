@@ -31,15 +31,24 @@ def _f(v) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _first_value(row, *names):
+    for name in names:
+        if name in row and row[name] is not None:
+            return row[name]
+    return ""
+
+
 def rows_from_global(df) -> list[dict]:
     out = []
     for _, r in df.iterrows():
-        title = _s(r.get("标题"))
+        title = _s(_first_value(r, "标题", "新闻标题", "title"))
         if not title:
             continue
         out.append({
-            "title": title, "summary": _s(r.get("摘要")),
-            "publish_time": _s(r.get("发布时间")), "url": _s(r.get("链接")),
+            "title": title,
+            "summary": _s(_first_value(r, "摘要", "内容", "新闻内容", "summary")),
+            "publish_time": _s(_first_value(r, "发布时间", "时间", "publish_time")),
+            "url": _s(_first_value(r, "链接", "新闻链接", "url")),
             "source": "东方财富全球快讯", "scope": "market", "stock_code": "",
             "category": "news",
         })
@@ -141,8 +150,16 @@ def info_from_individual(df) -> dict:
 
 def fetch_global_news(limit: int = 100) -> list[dict]:
     import akshare as ak
+    # AKShare 1.20.41 将 stock_info_global_em 更名为 stock_news_global_em。
+    fn = getattr(ak, "stock_news_global_em", None) or getattr(
+        ak, "stock_info_global_em", None)
+    if fn is None:
+        raise DataSourceError("当前 AKShare 版本没有全球快讯接口")
     try:
-        df = ak.stock_info_global_em()
+        try:
+            df = fn()
+        except TypeError:
+            df = fn(symbol="全部")
         return rows_from_global(df)[:limit]
     except Exception as e:
         raise DataSourceError(f"全球快讯获取失败: {e}") from e

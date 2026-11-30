@@ -336,7 +336,8 @@ class App(tk.Tk):
         self._button(row2, "AI 设置", self._open_settings, width=12).pack(side="left", padx=8)
         row3 = tk.Frame(ab, bg=CARD)
         row3.pack(fill="x", pady=(10, 0))
-        self._button(row3, "立即执行今日流程", self._task_daily, width=18).pack(side="left")
+        self._button(row3, "盘中快照执行", self._task_intraday, width=14).pack(side="left")
+        self._button(row3, "盘后完整流程", self._task_daily, width=14).pack(side="left", padx=8)
         self._button(row3, "中止任务", self._request_stop, width=10).pack(side="left", padx=8)
         row4 = tk.Frame(ab, bg=CARD)
         row4.pack(fill="x", pady=(10, 0))
@@ -415,7 +416,11 @@ class App(tk.Tk):
             self.root_dir, log, stop))
 
     def _task_daily(self):
-        self._run("今日流程", lambda log, stop: core.run_daily(self.root_dir, log, stop))
+        self._run("盘后完整流程", lambda log, stop: core.run_daily(self.root_dir, log, stop))
+
+    def _task_intraday(self):
+        self._run("盘中快照执行", lambda log, stop: core.run_intraday(
+            self.root_dir, log, stop))
 
     def _ai_form_values(self):
         return (self.ai_base.get().strip(), self.ai_model.get().strip(),

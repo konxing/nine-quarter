@@ -663,6 +663,13 @@ def run_daily(root: Path, log, stop=None) -> int:
     return run_step([str(py), "-m", "backend.cli", "daily"], Path(root), log, stop)
 
 
+def run_intraday(root: Path, log, stop=None) -> int:
+    py = venv_python(Path(root))
+    if py is None:
+        return -1
+    return run_step([str(py), "-m", "backend.cli", "intraday"], Path(root), log, stop)
+
+
 def _spawn(cmd: list[str], cwd: Path, log_path: Path):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     fh = open(log_path, "a", encoding="utf-8")

@@ -253,6 +253,25 @@ def trades(limit: int = 100):
         conn.close()
 
 
+@router.get("/wakeups")
+def wakeups(limit: int = 50):
+    """AI 自调度唤醒排表：计划时间、状态、来源、原因与最近一次执行记录。"""
+    conn = _conn()
+    try:
+        ws = _rows(
+            conn,
+            "SELECT id,scheduled_at,status,source,reason,last_error,created_at,"
+            "completed_at FROM ai_wakeups ORDER BY id DESC LIMIT ?", (limit,))
+        for w in ws:
+            run = conn.execute(
+                "SELECT id,run_at,status,error,next_review_at FROM ai_review_runs "
+                "WHERE wakeup_id=? ORDER BY id DESC LIMIT 1", (w["id"],)).fetchone()
+            w["latest_run"] = dict(run) if run else None
+        return {"wakeups": ws}
+    finally:
+        conn.close()
+
+
 @router.get("/reviews")
 def reviews(date: str | None = None):
     conn = _conn()

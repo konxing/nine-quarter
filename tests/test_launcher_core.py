@@ -235,6 +235,18 @@ class TestDetect:
         assert core.backfill_data(root, messages.append) == 0
         assert any("数据校验通过" in message for message in messages)
 
+    def test_run_intraday_invokes_intraday_cli(self, root, monkeypatch):
+        calls = []
+        monkeypatch.setattr(core, "venv_python", lambda root: Path("python.exe"))
+
+        def fake(cmd, cwd, log, stop=None):
+            calls.append(cmd)
+            return 0
+
+        monkeypatch.setattr(core, "run_step", fake)
+        assert core.run_intraday(root, lambda m: None) == 0
+        assert calls[0][1:] == ["-m", "backend.cli", "intraday"]
+
     def test_port_open_false_when_nothing_listening(self):
         assert core.port_open(_free_port()) is False
 

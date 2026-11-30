@@ -90,6 +90,20 @@ def cmd_morning(args) -> None:
         conn.close()
 
 
+def cmd_intraday(args) -> None:
+    from .ai_config import apply_ai_overrides, load_ai_overrides
+    from .pipeline import run_intraday
+    _require_current_date(args.date)
+    init_db(settings.db_path)
+    conn = connect(settings.db_path)
+    try:
+        apply_ai_overrides(settings, load_ai_overrides(conn))
+        res = run_intraday(conn, settings, today=args.date)
+        print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+    finally:
+        conn.close()
+
+
 def cmd_info(args) -> None:
     from .data_sources.info import update_stock_info
     init_db(settings.db_path)
@@ -120,6 +134,9 @@ def main() -> None:
     m = sub.add_parser("morning")
     m.add_argument("--date", default=None, help="YYYY-MM-DD，只允许北京时间当前日期")
     m.set_defaults(fn=cmd_morning)
+    it = sub.add_parser("intraday")
+    it.add_argument("--date", default=None, help="YYYY-MM-DD，只允许北京时间当前日期")
+    it.set_defaults(fn=cmd_intraday)
     inf = sub.add_parser("info")
     inf.add_argument("--force", action="store_true", help="强制刷新已有行业")
     inf.set_defaults(fn=cmd_info)
