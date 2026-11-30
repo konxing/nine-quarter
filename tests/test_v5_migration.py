@@ -136,8 +136,9 @@ def schema_objects(conn):
 
 
 def assert_v5_schema(conn):
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     assert "decision_at" in columns(conn, "orders")
+    assert "limit_price" in columns(conn, "orders")
     assert "trade_at" in columns(conn, "trades")
     assert {"ai_wakeups", "ai_review_runs"} <= tables(conn)
     assert columns(conn, "ai_wakeups") == {

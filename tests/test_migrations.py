@@ -117,8 +117,8 @@ def test_v2_database_is_backed_up_and_migrated(tmp_path):
     init_db(db)
     conn = connect(db)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
-        assert {"pick_id", "decision_at"} <= columns(conn, "orders")
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert {"pick_id", "decision_at", "limit_price"} <= columns(conn, "orders")
         assert "trade_at" in columns(conn, "trades")
         assert {"owner", "lease_until", "heartbeat_at", "attempt"} <= columns(conn, "job_runs")
         assert {
@@ -215,8 +215,8 @@ def test_fresh_in_memory_schema_contains_all_v5_objects():
     conn = sqlite3.connect(":memory:")
     try:
         conn.executescript(SCHEMA)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
-        assert {"pick_id", "decision_at"} <= columns(conn, "orders")
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert {"pick_id", "decision_at", "limit_price"} <= columns(conn, "orders")
         assert "trade_at" in columns(conn, "trades")
         assert {"owner", "lease_until", "heartbeat_at", "attempt"} <= columns(conn, "job_runs")
         assert {
@@ -240,7 +240,7 @@ def test_fresh_file_database_is_v5_without_a_backup(tmp_path):
     init_db(db)
     conn = connect(db)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
         assert {
             "decision_attempts", "review_attempts", "order_attempts",
             "ai_wakeups", "ai_review_runs",
@@ -263,7 +263,7 @@ def test_v3_database_upgrades_to_v4_with_order_attempts(tmp_path):
     init_db(db)
     conn = connect(db)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
         assert "order_attempts" in tables(conn)
         assert {"ai_wakeups", "ai_review_runs"} <= tables(conn)
     finally:
@@ -275,6 +275,6 @@ def test_release_version_and_schema_version_interfaces():
     from backend.migrations import SCHEMA_VERSION
     from backend.version import APP_VERSION, app_version
 
-    assert SCHEMA_VERSION == 5
+    assert SCHEMA_VERSION == 6
     assert APP_VERSION == "3.1.0"
     assert app_version() == "3.1.0"

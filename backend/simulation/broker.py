@@ -31,7 +31,8 @@ def create_order(conn: sqlite3.Connection, decision_date: str, code: str,
                  name: str, side: str, target_weight: float,
                  planned_shares: int, ref_price: float, reason: str,
                  pick_id: int | None = None, commit: bool = True,
-                 decision_at: str | None = None) -> int:
+                 decision_at: str | None = None,
+                 limit_price: float | None = None) -> int:
     # 幂等：同一决策日、同一股票、同一方向只允许一张订单。
     existing = conn.execute(
         "SELECT id FROM orders WHERE decision_date=? AND code=? AND side=? "
@@ -46,10 +47,11 @@ def create_order(conn: sqlite3.Connection, decision_date: str, code: str,
         return pending["id"]
     cur = conn.execute(
         "INSERT INTO orders(decision_date,decision_at,code,name,side,status,"
-        "target_weight,planned_shares,ref_price,reason,pick_id,created_at,updated_at) "
-        "VALUES (?,?,?,?,?, 'pending',?,?,?,?,?,datetime('now'),datetime('now'))",
+        "target_weight,planned_shares,ref_price,limit_price,reason,pick_id,"
+        "created_at,updated_at) "
+        "VALUES (?,?,?,?,?, 'pending',?,?,?,?,?,?,datetime('now'),datetime('now'))",
         (decision_date, decision_at, code, name, side, target_weight,
-         planned_shares, ref_price, reason, pick_id))
+         planned_shares, ref_price, limit_price, reason, pick_id))
     if commit:
         conn.commit()
     return cur.lastrowid
@@ -121,6 +123,26 @@ def _same_day_timestamp_ok(decision_at: object, quote_at: object,
     """同日目标证券成交：行情必须严格晚于决策且落在撮合日。"""
     return _quote_on_trade_date_ok(decision_at, quote_at, trade_date,
                                    strictly_after=True)
+
+
+def _limit_price_ok(side: str, price: float, limit: object) -> bool:
+    """买单不高于限价、卖单不低于限价；无有效限价视为市价单。"""
+    try:
+        value = float(limit)
+    except (TypeError, ValueError):
+        return True
+    if value <= 0:
+        return True
+    if side == "buy":
+        return price <= value + 1e-9
+    return price >= value - 1e-9
+
+
+def _hold_for_limit(conn, order_id: int) -> None:
+    """未触及限价不是失败，不计等待天数，也不消耗过期次数。"""
+    conn.execute(
+        "UPDATE orders SET status='pending', updated_at=datetime('now') "
+        "WHERE id=? AND status='processing'", (order_id,))
 
 
 def _reliable_trade_at(value: object, decision_at: object,
@@ -254,7 +276,8 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                            price_source: str = "daily_open",
                            max_position_weight: float = 1.0,
                            chinext_min_assets: float = CHINEXT_MIN_ASSETS_DEFAULT,
-                           account_total_assets: float | None = None) -> list[dict]:
+                           account_total_assets: float | None = None,
+                           ignore_missing_bars: bool = False) -> list[dict]:
     """逐单原子处理 pending 订单，bars 必须是撮合日真实可得行情。"""
     cost_kwargs = cost_kwargs or {}
     order_ids = [r["id"] for r in conn.execute(
@@ -282,6 +305,14 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                 continue
 
             if bar is None:
+                if ignore_missing_bars:
+                    conn.execute(
+                        "UPDATE orders SET status='pending', "
+                        "updated_at=datetime('now') WHERE id=? AND status='processing'",
+                        (order_id,))
+                    events.append(dict(order_id=order_id, code=code,
+                                       action="pending", reason="暂无行情"))
+                    continue
                 action = _wait_or_expire(conn, o, expire_days, trade_date, "无当日行情")
                 events.append(dict(order_id=order_id, code=code, action=action,
                                    reason="无当日行情"))
@@ -308,6 +339,12 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                     action = _wait_or_expire(conn, o, expire_days, trade_date, reason)
                     events.append(dict(order_id=order_id, code=code, action=action,
                                        reason=reason))
+                    continue
+                if not _limit_price_ok("buy", price, o["limit_price"]):
+                    _hold_for_limit(conn, order_id)
+                    events.append(dict(
+                        order_id=order_id, code=code, action="pending",
+                        reason=f"未到买入限价 {o['limit_price']}"))
                     continue
                 shares = _affordable_buy_shares(
                     conn, code, price, o["planned_shares"], cost_kwargs,
@@ -348,6 +385,12 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                 action = _wait_or_expire(conn, o, expire_days, trade_date, reason)
                 events.append(dict(order_id=order_id, code=code, action=action,
                                    reason=reason))
+                continue
+            if not _limit_price_ok("sell", price, o["limit_price"]):
+                _hold_for_limit(conn, order_id)
+                events.append(dict(
+                    order_id=order_id, code=code, action="pending",
+                    reason=f"未到卖出限价 {o['limit_price']}"))
                 continue
             shares = min(o["planned_shares"], elig)
             costs = trade_costs(shares * price, "sell", **cost_kwargs)

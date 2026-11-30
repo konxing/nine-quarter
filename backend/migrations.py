@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # Keep these statements free of semicolons so each can run inside the explicit
 # migration transaction as well as in the fresh-install SCHEMA script.
@@ -155,6 +155,7 @@ def migrate_database(db_path: Path) -> None:
             conn.execute("BEGIN IMMEDIATE")
             _ensure_column(conn, "orders", "pick_id", "INTEGER")
             _ensure_column(conn, "orders", "decision_at", "TEXT")
+            _ensure_column(conn, "orders", "limit_price", "REAL")
             _ensure_column(conn, "trades", "trade_at", "TEXT")
             _ensure_column(conn, "job_runs", "owner", "TEXT DEFAULT ''")
             _ensure_column(conn, "job_runs", "lease_until", "TEXT DEFAULT ''")

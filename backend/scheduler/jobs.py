@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from ..config import Settings
 from ..data_sources.calendar import is_trading_day
@@ -21,6 +22,8 @@ from ..simulation.account import ensure_account
 
 log = logging.getLogger("nine-quarter.scheduler")
 _scheduler: BackgroundScheduler | None = None
+_order_poll_lock = threading.Lock()
+_next_order_poll_at: dt.datetime | None = None
 
 
 def _daily_safe(cfg: Settings) -> None:
@@ -60,6 +63,35 @@ def _wakeup_safe(cfg: Settings) -> None:
         run_due_wakeups(cfg)
     except Exception:
         log.exception("AI 唤醒任务异常")
+
+
+def _order_poll_safe(cfg: Settings) -> None:
+    """交易时段限价委托轮询；下一轮间隔由现价与限价的距离决定。"""
+    global _next_order_poll_at
+    tz = ZoneInfo(cfg.timezone)
+    now = dt.datetime.now(tz)
+    with _order_poll_lock:
+        if _next_order_poll_at is not None and now < _next_order_poll_at:
+            return
+        # 先占位，防止极端情况下同一进程内重入。
+        _next_order_poll_at = now + dt.timedelta(
+            seconds=max(0.5, cfg.order_poll_max_seconds))
+    from ..pipeline import run_order_poll
+    conn = connect(cfg.db_path)
+    try:
+        result = run_order_poll(conn, cfg, now=now)
+        interval = float(result.get("next_interval") or cfg.order_poll_max_seconds)
+        if result.get("fills"):
+            log.info("限价轮询成交：fills=%s attempts=%s next=%.1fs",
+                     result.get("fills"), result.get("attempts"), interval)
+    except Exception:
+        log.exception("限价委托轮询异常")
+        interval = max(0.5, cfg.order_poll_max_seconds)
+    finally:
+        conn.close()
+    with _order_poll_lock:
+        _next_order_poll_at = dt.datetime.now(tz) + dt.timedelta(
+            seconds=max(0.5, interval))
 
 
 def should_catchup(conn, cfg: Settings, now: dt.datetime | None = None) -> bool:
@@ -133,11 +165,21 @@ def start_scheduler(cfg: Settings) -> BackgroundScheduler:
         _wakeup_safe, CronTrigger(minute="*", timezone=cfg.timezone),
         args=[cfg], id="wakeup", coalesce=True, max_instances=1,
         misfire_grace_time=55)
+    global _next_order_poll_at
+    _next_order_poll_at = None
+    if cfg.order_poll_max_seconds > 0:
+        # 1 秒心跳只做本地到期判断；真实行情请求由动态间隔门控。
+        tick = min(1.0, max(0.5, cfg.order_poll_min_seconds))
+        sched.add_job(
+            _order_poll_safe, IntervalTrigger(seconds=tick, timezone=cfg.timezone),
+            args=[cfg], id="order-poll", coalesce=True, max_instances=1,
+            misfire_grace_time=5)
     sched.start()
     _scheduler = sched
     schedule_startup_catchup(cfg)
-    log.info("调度器已启动：上午 %s，盘后 %s，AI 唤醒每分钟（%s）",
-             cfg.morning_time, cfg.daily_times, cfg.timezone)
+    log.info("调度器已启动：上午 %s，盘后 %s，AI 唤醒每分钟，限价轮询 %.1f~%.1fs（%s）",
+             cfg.morning_time, cfg.daily_times, cfg.order_poll_min_seconds,
+             cfg.order_poll_max_seconds, cfg.timezone)
     return sched
 
 

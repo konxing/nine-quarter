@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS orders (
     target_weight REAL DEFAULT 0,
     planned_shares INTEGER DEFAULT 0,
     ref_price REAL DEFAULT 0,
+    limit_price REAL,
     filled_date TEXT DEFAULT '',
     filled_price REAL DEFAULT 0,
     filled_shares INTEGER DEFAULT 0,

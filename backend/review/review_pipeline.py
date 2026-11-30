@@ -10,7 +10,11 @@ from pathlib import Path
 
 from ..ai_analysis.client import AIError
 from ..ai_analysis.prompts import REVIEW_PROMPT_VERSION, REVIEW_SYSTEM
-from ..ai_analysis.wakeup import beijing_now, parse_next_review, schedule_wakeup
+from ..ai_analysis.wakeup import (
+    beijing_now,
+    parse_next_reviews,
+    schedule_wakeup,
+)
 from ..db import transaction
 from ..migrations import SCHEMA_VERSION
 from ..runtime.provenance import record_review_attempt
@@ -140,6 +144,9 @@ def _normalize_review(raw: dict) -> dict:
         "position_advice": advice,
         "next_review": (raw.get("next_review")
                         if isinstance(raw.get("next_review"), dict) else None),
+        "next_reviews": ([item for item in raw.get("next_reviews", [])
+                          if isinstance(item, dict)]
+                         if isinstance(raw.get("next_reviews"), list) else None),
     }
 
 
@@ -242,8 +249,11 @@ def run_review(conn, client, review_date: str, target_date: str,
     report_md = _render_md(quant, report, ai_status)
     side_effects_status = "done" if ai_status == "ok" else "not_required"
     next_wakeup_at = None
+    next_wakeups_at: list[str] = []
+    next_wakeup_ids: list[int] = []
     wakeup_fallback = None
     wakeup_reason = ""
+    wakeup_rejected: list[str] = []
     with transaction(conn):
         conn.execute(
             "INSERT INTO reviews(review_date,target_date,ai_status,quant_json,report_md,ai_raw,created_at) "
@@ -296,18 +306,30 @@ def run_review(conn, client, review_date: str, target_date: str,
 
         # 仅当 AI 真实配置且复盘输出通过校验、首次成功时才创建下次唤醒。
         if ai_status == "ok" and not already_ok and ai_configured:
-            scheduled, wakeup_fallback = parse_next_review(
+            scheduled_times, wakeup_fallback, wakeup_rejected = parse_next_reviews(
                 report, now if now is not None else beijing_now())
-            next_wakeup_at = scheduled.isoformat()
-            wakeup_reason = (
-                "复盘未给出有效下次时间，60 分钟兜底" if wakeup_fallback
-                else "AI 复盘成功，安排下次唤醒")
-            wake_id = schedule_wakeup(conn, scheduled, "daily_review",
-                                      wakeup_reason, commit=False)
-            actual = conn.execute(
-                "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
-                (wake_id,)).fetchone()["scheduled_at"]
-            next_wakeup_at = actual
+            for index, scheduled in enumerate(scheduled_times, 1):
+                reason = (
+                    "复盘未给出有效下次时间，60 分钟兜底" if wakeup_fallback
+                    else f"AI 复盘成功，安排下次唤醒 {index}/"
+                         f"{len(scheduled_times)}")
+                wake_id = schedule_wakeup(conn, scheduled, "daily_review",
+                                          reason, commit=False)
+                actual = conn.execute(
+                    "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
+                    (wake_id,)).fetchone()["scheduled_at"]
+                if actual in next_wakeups_at:
+                    conn.execute("DELETE FROM ai_wakeups WHERE id=?", (wake_id,))
+                    wakeup_rejected.append(
+                        f"next_reviews 第 {index} 项：顺延后与已安排时间重复")
+                    continue
+                next_wakeup_ids.append(wake_id)
+                next_wakeups_at.append(actual)
+            next_wakeup_at = next_wakeups_at[0] if next_wakeups_at else None
+            if wakeup_fallback:
+                wakeup_reason = "复盘未给出有效下次时间，60 分钟兜底"
+            else:
+                wakeup_reason = f"AI 复盘成功，安排 {len(next_wakeups_at)} 个下次唤醒"
 
     try:
         (reports_dir / f"{review_date}.md").write_text(report_md, encoding="utf-8")
@@ -316,5 +338,8 @@ def run_review(conn, client, review_date: str, target_date: str,
     return {"ai_status": ai_status, "review_date": review_date,
             "target_date": target_date, "report_md": report_md,
             "next_wakeup_at": next_wakeup_at,
+            "next_wakeups_at": next_wakeups_at,
+            "next_wakeup_ids": next_wakeup_ids,
+            "next_wakeup_rejected": wakeup_rejected,
             "wakeup_fallback": wakeup_fallback,
             "next_wakeup_reason": wakeup_reason}

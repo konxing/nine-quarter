@@ -10,7 +10,8 @@ from .rules import (
 
 def plan_buy(pick: dict, total_assets: float, cash: float,
              max_weight: float, held_value: float = 0.0,
-             chinext_min_assets: float = CHINEXT_MIN_ASSETS_DEFAULT) -> dict | None:
+             chinext_min_assets: float = CHINEXT_MIN_ASSETS_DEFAULT,
+             limit_price: float | None = None) -> dict | None:
     weight = min(float(pick.get("suggested_weight", 0.0)), max_weight)
     price = float(pick.get("ref_price") or 0.0)
     if weight <= 0 or price <= 0 or total_assets <= 0:
@@ -28,12 +29,13 @@ def plan_buy(pick: dict, total_assets: float, cash: float,
     return {
         "code": pick["code"], "name": pick.get("name", ""), "side": "buy",
         "target_weight": round(weight, 4), "planned_shares": shares,
-        "ref_price": price, "reason": pick.get("reason", ""),
+        "ref_price": price, "limit_price": limit_price,
+        "reason": pick.get("reason", ""),
     }
 
 
 def plan_sell(code: str, name: str, action: str, held_shares: int,
-              reason: str) -> dict | None:
+              reason: str, limit_price: float | None = None) -> dict | None:
     if action not in ("sell", "reduce") or held_shares <= 0:
         return None
     shares = held_shares if action == "sell" else (held_shares // 2)
@@ -44,5 +46,6 @@ def plan_sell(code: str, name: str, action: str, held_shares: int,
         return None
     return {
         "code": code, "name": name, "side": "sell", "target_weight": 0.0,
-        "planned_shares": shares, "ref_price": 0.0, "reason": reason,
+        "planned_shares": shares, "ref_price": 0.0, "limit_price": limit_price,
+        "reason": reason,
     }

@@ -267,6 +267,7 @@ export interface Order {
   target_weight: number;
   planned_shares: number;
   ref_price: number;
+  limit_price: number | null;
   filled_date: string;
   filled_price: number;
   filled_shares: number;

@@ -223,6 +223,7 @@ export default function PortfolioPage() {
                       <th className="num">目标仓位</th>
                       <th className="num">计划股数</th>
                       <th className="num">参考价</th>
+                      <th className="num">限价</th>
                       <th>成交（日期 / 价 / 股数）</th>
                       <th className="num">费用</th>
                       <th className="num">等待天数</th>
@@ -248,6 +249,7 @@ export default function PortfolioPage() {
                         <td className="num">{fmtWeight(o.target_weight)}</td>
                         <td className="num">{fmtInt(o.planned_shares)}</td>
                         <td className="num">{fmtNum(o.ref_price)}</td>
+                        <td className="num">{fmtNum(o.limit_price)}</td>
                         <td>
                           {o.status === "filled"
                             ? `${o.filled_date || DASH} / ${fmtNum(o.filled_price)} / ${fmtInt(o.filled_shares)}`

@@ -74,6 +74,49 @@ class TestNoLookahead:
         assert _status(conn, oid) == "pending"
 
 
+class TestLimitOrders:
+    def test_buy_limit_not_reached_stays_pending_without_wait_day(self, conn):
+        oid = create_order(conn, "2026-11-09", "sh.600000", "测试股", "buy",
+                           0.1, 1000, 10.0, "限价买入", limit_price=9.8)
+        events = process_pending_orders(
+            conn, "2026-11-10", {"sh.600000": _bar(open=10.0)})
+        assert _status(conn, oid) == "pending"
+        assert conn.execute("SELECT COUNT(*) n FROM trades").fetchone()["n"] == 0
+        assert conn.execute("SELECT wait_days FROM orders WHERE id=?",
+                            (oid,)).fetchone()[0] == 0
+        assert events[0]["action"] == "pending"
+
+    def test_buy_limit_reached_fills_at_market(self, conn):
+        oid = create_order(conn, "2026-11-09", "sh.600000", "测试股", "buy",
+                           0.1, 1000, 10.0, "限价买入", limit_price=10.5)
+        process_pending_orders(conn, "2026-11-10",
+                               {"sh.600000": _bar(open=10.0)})
+        order = conn.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+        assert order["status"] == "filled"
+        assert order["filled_price"] == 10.0
+
+    def test_sell_limit_not_reached_stays_pending(self, conn):
+        record_buy(conn, "sh.600000", "2026-11-08", 1000, 10.0,
+                   trade_costs(10000, "buy"))
+        conn.commit()
+        oid = create_order(conn, "2026-11-09", "sh.600000", "测试股", "sell",
+                           0.0, 1000, 10.0, "限价卖出", limit_price=10.5)
+        events = process_pending_orders(
+            conn, "2026-11-10", {"sh.600000": _bar(open=10.0)})
+        assert _status(conn, oid) == "pending"
+        assert events[0]["action"] == "pending"
+
+    def test_sell_limit_reached_fills(self, conn):
+        record_buy(conn, "sh.600000", "2026-11-08", 1000, 10.0,
+                   trade_costs(10000, "buy"))
+        conn.commit()
+        oid = create_order(conn, "2026-11-09", "sh.600000", "测试股", "sell",
+                           0.0, 1000, 10.0, "限价卖出", limit_price=9.9)
+        process_pending_orders(conn, "2026-11-10",
+                               {"sh.600000": _bar(open=10.0)})
+        assert _status(conn, oid) == "filled"
+
+
 class TestChiNextPermission:
     def test_pending_chinext_buy_cancelled_below_threshold(self, conn):
         oid = _order(conn, code="sz.300750")

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from .prompts import PICK_SYSTEM, build_user_prompt
+from .research import chat_with_research
 
 _REQUIRED_TEXT = ("reason", "bull_logic", "bear_risks", "horizon",
                   "buy_trigger", "invalid_condition", "edge_vs_peers")
@@ -109,12 +110,26 @@ def validate_picks(ai_output: dict, candidates: list[dict],
 
 
 def pick_stocks(client, payload: dict, candidates: list[dict],
-                max_weight: float) -> dict:
-    """调用 AI 并校验。返回 {picks, market_comment, raw}。AIError 由调用方处理。"""
-    raw = client.chat_json(PICK_SYSTEM, build_user_prompt(payload), retries=1)
+                max_weight: float, history_provider=None) -> dict:
+    """调用 AI 并校验。返回 {picks, market_comment, raw, research}。
+
+    传入 ``history_provider`` 时启用按需历史行情：AI 可先返回 data_requests，
+    系统取本地日/周/月线后再次调用，最多 3 轮。AIError 由调用方处理。
+    """
+    trace: list[dict] = []
+    if history_provider is None:
+        raw = client.chat_json(PICK_SYSTEM, build_user_prompt(payload), retries=1)
+    else:
+        allowed = {c["code"] for c in candidates}
+        allowed |= {h.get("code") for h in payload.get("holdings", [])
+                    if isinstance(h, dict) and h.get("code")}
+        raw, trace, _ = chat_with_research(
+            client, PICK_SYSTEM, payload, build_user_prompt, allowed,
+            history_provider)
     try:
         result = validate_picks(raw, candidates, max_weight)
     except ValueError as exc:
         raise PickValidationError(str(exc), raw) from exc
     result["raw"] = raw
+    result["research"] = trace
     return result

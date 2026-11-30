@@ -45,9 +45,11 @@ from ..runtime.provenance import canonical_json
 from ..simulation.account import eligible_shares, get_account, get_positions
 from ..simulation.broker import create_order, process_pending_orders
 from ..simulation.planning import plan_buy, plan_sell
-from ..simulation.rules import chinext_buy_block_reason
+from ..simulation.rules import chinext_buy_block_reason, is_chinext
 from .client import AIClient, AIError
+from .history import build_history
 from .prompts import WAKEUP_PROMPT_VERSION, WAKEUP_SYSTEM
+from .research import MAX_REQUESTS_PER_ROUND, MAX_ROUNDS, chat_with_research
 
 log = logging.getLogger("nine-quarter.wakeup")
 
@@ -55,8 +57,9 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 MIN_AFTER_MINUTES = 15
 MAX_AFTER_DAYS = 7
 DEFAULT_AFTER_MINUTES = 60
+MAX_NEXT_REVIEWS = 5
 DEFER_OPEN_TIME = "09:35"
-_ACTIONS = {"buy", "sell", "reduce", "hold"}
+_ACTIONS = {"buy", "sell", "reduce", "hold", "cancel"}
 
 
 class _AbortRun(RuntimeError):
@@ -108,24 +111,13 @@ def _defer_seconds() -> int:
 
 # ---------------------------------------------------------------- schedule parsing
 
-def parse_next_review(raw: dict, now: dt.datetime, *,
-                      min_after_minutes: int = MIN_AFTER_MINUTES,
-                      max_after_days: int = MAX_AFTER_DAYS,
-                      default_minutes: int = DEFAULT_AFTER_MINUTES
-                      ) -> tuple[dt.datetime, bool]:
-    """解析 AI 的下次复盘时间：合法范围 now+15 分钟 ~ now+7 天。
-
-    返回 ``(scheduled_at, fallback)``；非法/缺失使用 now+60 分钟兜底并标记。
-    ``next_review_at`` 与 ``after_minutes`` 二选一（前者优先）。
-    """
-    now = _to_shanghai(now)
-    fallback_at = now + dt.timedelta(minutes=default_minutes)
-    if not isinstance(raw, dict):
-        return fallback_at, True
-    spec = raw.get("next_review")
+def _parse_review_spec(spec, now: dt.datetime, *,
+                       min_after_minutes: int = MIN_AFTER_MINUTES,
+                       max_after_days: int = MAX_AFTER_DAYS
+                       ) -> dt.datetime | None:
     if not isinstance(spec, dict):
-        return fallback_at, True
-
+        return None
+    now = _to_shanghai(now)
     target: dt.datetime | None = None
     explicit = spec.get("next_review_at")
     if explicit not in (None, ""):
@@ -139,15 +131,75 @@ def parse_next_review(raw: dict, now: dt.datetime, *,
         if (isinstance(minutes, (int, float)) and not isinstance(minutes, bool)
                 and math.isfinite(float(minutes))):
             target = now + dt.timedelta(minutes=float(minutes))
-
     if target is None:
-        return fallback_at, True
+        return None
     target = target.astimezone(SHANGHAI)
     lower = now + dt.timedelta(minutes=min_after_minutes)
     upper = now + dt.timedelta(days=max_after_days)
     if target < lower or target > upper:
-        return fallback_at, True
-    return target, False
+        return None
+    return target
+
+
+def parse_next_reviews(raw: dict, now: dt.datetime, *,
+                       min_after_minutes: int = MIN_AFTER_MINUTES,
+                       max_after_days: int = MAX_AFTER_DAYS,
+                       default_minutes: int = DEFAULT_AFTER_MINUTES,
+                       max_reviews: int = MAX_NEXT_REVIEWS
+                       ) -> tuple[list[dt.datetime], bool, list[str]]:
+    """解析 1~5 个下次时点；兼容单个 next_review。
+
+    返回 ``(scheduled_times, fallback, rejected)``。无效项跳过；全部无效或
+    缺失时用 now+60 分钟兜底并标记 fallback；重复到分钟的时点自动去重。
+    """
+    now = _to_shanghai(now)
+    fallback_at = now + dt.timedelta(minutes=default_minutes)
+    if not isinstance(raw, dict):
+        return [fallback_at], True, ["未提供下次唤醒时间"]
+    if isinstance(raw.get("next_reviews"), list):
+        specs = raw["next_reviews"]
+        label = "next_reviews"
+    elif isinstance(raw.get("next_review"), dict):
+        specs = [raw["next_review"]]
+        label = "next_review"
+    else:
+        return [fallback_at], True, ["未提供下次唤醒时间"]
+
+    valid: list[dt.datetime] = []
+    rejected: list[str] = []
+    seen: set[str] = set()
+    for index, spec in enumerate(specs, 1):
+        if len(valid) >= max_reviews:
+            rejected.append(f"{label} 第 {index} 项：超过 {max_reviews} 个上限")
+            continue
+        target = _parse_review_spec(
+            spec, now, min_after_minutes=min_after_minutes,
+            max_after_days=max_after_days)
+        if target is None:
+            rejected.append(f"{label} 第 {index} 项：时间非法或超出范围")
+            continue
+        key = target.replace(second=0, microsecond=0).isoformat()
+        if key in seen:
+            rejected.append(f"{label} 第 {index} 项：重复时间")
+            continue
+        seen.add(key)
+        valid.append(target)
+    if not valid:
+        return [fallback_at], True, rejected or [f"{label} 无有效时间"]
+    valid.sort()
+    return valid, False, rejected
+
+
+def parse_next_review(raw: dict, now: dt.datetime, *,
+                      min_after_minutes: int = MIN_AFTER_MINUTES,
+                      max_after_days: int = MAX_AFTER_DAYS,
+                      default_minutes: int = DEFAULT_AFTER_MINUTES
+                      ) -> tuple[dt.datetime, bool]:
+    """单时点兼容入口；返回第一个时点与是否兜底。"""
+    times, fallback, _ = parse_next_reviews(
+        raw, now, min_after_minutes=min_after_minutes,
+        max_after_days=max_after_days, default_minutes=default_minutes)
+    return times[0], fallback
 
 
 def _defer_to_next_open(conn: sqlite3.Connection, when: dt.datetime,
@@ -228,9 +280,11 @@ def _action_direction(action: str) -> str:
 
 
 def _normalize_actions_detailed(
-        raw: dict, candidate_codes, held_codes) -> tuple[list[dict], list[str]]:
+        raw: dict, candidate_codes, held_codes,
+        pending_orders: dict | None = None) -> tuple[list[dict], list[str]]:
     candidates = set(candidate_codes or ())
     held = set(held_codes or ())
+    pending = pending_orders or {}
     if not isinstance(raw, dict) or not isinstance(raw.get("actions"), list):
         return [], []
     valid: list[dict] = []
@@ -252,16 +306,27 @@ def _normalize_actions_detailed(
         if action not in _ACTIONS:
             reject(code, action, "非法动作")
             continue
-        if action == "buy" and code not in candidates:
-            reject(code, action, "买入代码不在候选白名单")
-            continue
-        if action in ("sell", "reduce") and code not in held:
-            reject(code, action, "卖出/减仓代码不在持仓白名单")
-            continue
-        if action == "hold" and code not in (candidates | held):
-            reject(code, action, "持有代码不在候选或持仓白名单")
-            continue
-        direction = _action_direction(action)
+        side = None
+        if action == "cancel":
+            side = item.get("side")
+            if side not in ("buy", "sell"):
+                reject(code, action, "撤单缺少买卖方向")
+                continue
+            if (code, side) not in pending:
+                reject(code, action, "没有对应的待成交委托")
+                continue
+            direction = f"cancel:{side}"
+        else:
+            if action == "buy" and code not in candidates:
+                reject(code, action, "买入代码不在候选白名单")
+                continue
+            if action in ("sell", "reduce") and code not in held:
+                reject(code, action, "卖出/减仓代码不在持仓白名单")
+                continue
+            if action == "hold" and code not in (candidates | held):
+                reject(code, action, "持有代码不在候选或持仓白名单")
+                continue
+            direction = _action_direction(action)
         if (code, direction) in seen:
             reject(code, action, "同一代码同一方向重复")
             continue
@@ -275,17 +340,41 @@ def _normalize_actions_detailed(
                 reject(code, action, "权重非法")
                 continue
             weight = round(float(raw_weight), 4)
+            if item.get("limit_price") is None:
+                reject(code, action, "买入缺少限价")
+                continue
+        limit_price = None
+        if action in ("buy", "sell", "reduce") and item.get("limit_price") is not None:
+            raw_limit = item.get("limit_price")
+            if isinstance(raw_limit, bool):
+                reject(code, action, "限价非法")
+                continue
+            try:
+                limit_price = float(raw_limit)
+            except (TypeError, ValueError):
+                reject(code, action, "限价非法")
+                continue
+            if not math.isfinite(limit_price) or limit_price <= 0:
+                reject(code, action, "限价非法")
+                continue
+            limit_price = round(limit_price, 3)
         seen.add((code, direction))
-        valid.append({
+        normalized = {
             "code": code, "action": action, "weight": weight,
-            "reason": str(item.get("reason", "")),
-        })
+            "reason": str(item.get("reason", "")), "limit_price": limit_price,
+        }
+        if side is not None:
+            normalized["side"] = side
+            normalized["order_id"] = pending.get((code, side), {}).get("id")
+        valid.append(normalized)
     return valid, rejected
 
 
-def normalize_actions(raw, candidate_codes, held_codes) -> list[dict]:
+def normalize_actions(raw, candidate_codes, held_codes,
+                      pending_orders: dict | None = None) -> list[dict]:
     """只保留代码白名单内、动作合法、权重合法且同向去重的动作。"""
-    return _normalize_actions_detailed(raw, candidate_codes, held_codes)[0]
+    return _normalize_actions_detailed(
+        raw, candidate_codes, held_codes, pending_orders)[0]
 
 
 def normalize_data_priority(raw, candidate_codes, held_codes
@@ -418,9 +507,17 @@ def _recent_trades(conn, limit: int = 20) -> list[dict]:
 
 def _recent_orders(conn, limit: int = 10) -> list[dict]:
     rows = conn.execute(
-        "SELECT decision_date,decision_at,code,side,status,planned_shares,"
-        "filled_price,reason FROM orders ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        "SELECT id,decision_date,decision_at,code,side,status,target_weight,"
+        "planned_shares,ref_price,limit_price,filled_price,reason,updated_at "
+        "FROM orders ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in reversed(rows)]
+
+
+def _pending_orders_map(conn) -> dict[tuple[str, str], dict]:
+    rows = conn.execute(
+        "SELECT id,code,side,limit_price,planned_shares,reason FROM orders "
+        "WHERE status='pending'").fetchall()
+    return {(r["code"], r["side"]): dict(r) for r in rows}
 
 
 def _capture_quotes(codes: list[str]) -> dict[str, dict]:
@@ -446,9 +543,21 @@ def _estimate_equity(conn, prices: dict[str, float]) -> float:
     return total
 
 
+def _latest_total_assets(conn, as_of: str) -> float:
+    row = conn.execute(
+        "SELECT total_assets FROM account_daily WHERE date<=? "
+        "ORDER BY date DESC LIMIT 1", (as_of,)).fetchone()
+    if row is not None and row["total_assets"] is not None:
+        return float(row["total_assets"])
+    return _estimate_equity(conn, {})
+
+
 def _build_input(conn, cfg: Settings, wakeup_id: int, client,
                  today: str) -> tuple[dict, list[str], dict[str, dict]]:
     candidates = _load_candidates(conn, today)
+    # 不足 50 万时，旧 screen_runs 中残留的创业板候选也不能送到 AI 眼前。
+    if _latest_total_assets(conn, today) < cfg.chinext_min_assets:
+        candidates = [c for c in candidates if not is_chinext(c["code"])]
     candidate_codes = [c["code"] for c in candidates]
     positions = _positions_view(conn, today)
     held_codes = [p["code"] for p in positions]
@@ -482,6 +591,9 @@ def _build_input(conn, cfg: Settings, wakeup_id: int, client,
         "positions": positions,
         "recent_trades": _recent_trades(conn),
         "recent_orders": _recent_orders(conn),
+        "pending_orders": [dict(r) for r in conn.execute(
+            "SELECT id,decision_date,code,name,side,limit_price,planned_shares,reason "
+            "FROM orders WHERE status='pending' ORDER BY id")],
         "candidates": candidate_rows,
         "quotes": quotes,
         "allowed_codes": {
@@ -493,8 +605,17 @@ def _build_input(conn, cfg: Settings, wakeup_id: int, client,
             "min_after_minutes": cfg.wakeup_min_after_minutes,
             "max_after_days": cfg.wakeup_max_after_days,
             "default_after_minutes": cfg.wakeup_default_minutes,
+            "max_next_reviews": MAX_NEXT_REVIEWS,
+            "research_max_rounds": MAX_ROUNDS,
+            "research_max_requests_per_round": MAX_REQUESTS_PER_ROUND,
             "sell_requires_t1": True,
-            "prices_are_system_supplied": True,
+            "limit_prices_from_ai": True,
+            "execution_prices_from_market": True,
+            "limit_price_rules": {
+                "buy": "latest_price <= limit_price",
+                "sell": "latest_price >= limit_price",
+                "cancel_requires_side": True,
+            },
         },
         "provenance": {
             "wakeup_id": wakeup_id,
@@ -737,11 +858,16 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                                    owner, {}, "", "AI 未配置，无法唤醒",
                                    schedule_retry=False)
 
+        research_trace: list[dict] = []
         try:
             payload, candidate_codes, held_map = _build_input(
                 conn, cfg, wakeup_id, client, today)
-            user_input = canonical_json(payload)  # 与 input_json 逐字节一致
-            raw = client.chat_json(WAKEUP_SYSTEM, user_input, retries=1)
+            user_input = canonical_json(payload)
+            raw, research_trace, user_input = chat_with_research(
+                client, WAKEUP_SYSTEM, payload, canonical_json,
+                set(candidate_codes) | set(held_map),
+                lambda code, period, limit: build_history(
+                    conn, code, period, limit, as_of=today))
         except (AIError, ValueError, OSError) as exc:
             return _record_failure(conn, cfg, wakeup_id, job_name, biz_date,
                                    owner, locals().get("payload"), "",
@@ -757,7 +883,7 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                                    owner, payload, raw, "唤醒输出缺少 actions 数组")
 
         actions, rejected = _normalize_actions_detailed(
-            raw, candidate_codes, list(held_map))
+            raw, candidate_codes, list(held_map), _pending_orders_map(conn))
         data_priority_codes, data_priority_rejected = normalize_data_priority(
             raw, candidate_codes, list(held_map))
         feasible: list[dict] = []
@@ -770,12 +896,14 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                 continue
             feasible.append(action)
 
-        scheduled_at, fallback = parse_next_review(
+        scheduled_times, fallback, next_rejected = parse_next_reviews(
             raw, decision_at,
             min_after_minutes=cfg.wakeup_min_after_minutes,
             max_after_days=cfg.wakeup_max_after_days,
             default_minutes=cfg.wakeup_default_minutes)
         next_iso = ""
+        next_ids: list[int] = []
+        next_isos: list[str] = []
 
         execution_codes = sorted({
             a["code"] for a in feasible if a["action"] in ("buy", "sell", "reduce")}
@@ -802,6 +930,7 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
             name_map.setdefault(cand["code"], cand.get("name", ""))
 
         order_ids: list[int] = []
+        cancelled_ids: list[int] = []
         events: list[dict] = []
         run_id = None
         error_note = ""
@@ -822,6 +951,25 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
 
                 for action in feasible:
                     code = action["code"]
+                    if action["action"] == "cancel":
+                        side = action["side"]
+                        row = conn.execute(
+                            "SELECT id,reason FROM orders WHERE id=? AND code=? "
+                            "AND side=? AND status='pending'",
+                            (action.get("order_id"), code, side)).fetchone()
+                        if row is None:
+                            rejected.append(f"{code} cancel：委托已不存在")
+                            continue
+                        note = action.get("reason") or ""
+                        old = row["reason"] or ""
+                        reason = f"AI 撤销：{note}" + (
+                            f"；原委托理由：{old}" if old else "")
+                        conn.execute(
+                            "UPDATE orders SET status='cancelled', reason=?, "
+                            "updated_at=datetime('now') WHERE id=? "
+                            "AND status='pending'", (reason, row["id"]))
+                        cancelled_ids.append(row["id"])
+                        continue
                     if code not in bars:
                         continue
                     if action["action"] == "buy":
@@ -839,7 +987,8 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                              "reason": action["reason"]},
                             equity, cash, cfg.max_position_weight,
                             held_value=held_value,
-                            chinext_min_assets=cfg.chinext_min_assets)
+                            chinext_min_assets=cfg.chinext_min_assets,
+                            limit_price=action.get("limit_price"))
                         if plan is None:
                             rejected.append(f"{code} buy：无法生成买入计划")
                             continue
@@ -847,7 +996,8 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                             conn, today, code, plan["name"], "buy",
                             plan["target_weight"], plan["planned_shares"],
                             plan["ref_price"], plan["reason"], commit=False,
-                            decision_at=decision_iso))
+                            decision_at=decision_iso,
+                            limit_price=plan.get("limit_price")))
                     elif action["action"] in ("sell", "reduce"):
                         held = positions.get(code)
                         if held is None:
@@ -855,14 +1005,16 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                             continue
                         plan = plan_sell(code, name_map.get(code, ""),
                                          action["action"], held["shares"],
-                                         action["reason"])
+                                         action["reason"],
+                                         limit_price=action.get("limit_price"))
                         if plan is None:
                             rejected.append(f"{code} {action['action']}：无法生成卖出计划")
                             continue
                         order_ids.append(create_order(
                             conn, today, code, plan["name"], "sell", 0.0,
                             plan["planned_shares"], bars[code]["open"],
-                            plan["reason"], commit=False, decision_at=decision_iso))
+                            plan["reason"], commit=False, decision_at=decision_iso,
+                            limit_price=plan.get("limit_price")))
 
                 events = process_pending_orders(
                     conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
@@ -873,21 +1025,40 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
 
                 error_note = "；".join(rejected)[:2000]
                 next_source = "fallback" if fallback else "wakeup"
-                next_reason = ("唤醒未给出有效下次时间，60 分钟兜底"
-                               if fallback else f"AI 唤醒 #{wakeup_id} 安排下次复盘")
-                next_id = schedule_wakeup(conn, scheduled_at, next_source,
-                                          next_reason, commit=False,
-                                          open_time=cfg.wakeup_open_time)
-                actual_next = conn.execute(
-                    "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
-                    (next_id,)).fetchone()["scheduled_at"]
-                next_iso = actual_next
+                scheduled_keys: set[str] = set()
+                for index, scheduled_at in enumerate(scheduled_times, 1):
+                    planned = _defer_to_next_open(
+                        conn, scheduled_at, cfg.wakeup_open_time)
+                    key = planned.replace(second=0, microsecond=0).isoformat()
+                    if key in scheduled_keys:
+                        next_rejected.append(
+                            f"next_reviews 第 {index} 项：顺延后与已安排时间重复")
+                        continue
+                    scheduled_keys.add(key)
+                    next_reason = (
+                        "唤醒未给出有效下次时间，60 分钟兜底" if fallback else
+                        f"AI 唤醒 #{wakeup_id} 安排下次复盘 "
+                        f"{index}/{len(scheduled_times)}")
+                    next_id = schedule_wakeup(
+                        conn, planned, next_source, next_reason, commit=False,
+                        open_time=cfg.wakeup_open_time)
+                    actual_next = conn.execute(
+                        "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
+                        (next_id,)).fetchone()["scheduled_at"]
+                    next_ids.append(next_id)
+                    next_isos.append(actual_next)
+                next_iso = next_isos[0] if next_isos else ""
                 audit = {
                     "wakeup_id": wakeup_id,
                     "decision_at": decision_iso,
                     "quote_at": quote_at,
                     "next_review_fallback": fallback,
+                    "next_wakeups_at": next_isos,
+                    "next_wakeup_ids": next_ids,
+                    "next_reviews_rejected": list(next_rejected),
+                    "research": research_trace,
                     "rejected_actions": list(rejected),
+                    "cancelled_order_ids": list(cancelled_ids),
                     "data_priority": data_priority_codes,
                     "data_priority_rejected": data_priority_rejected,
                     "prompt_version": WAKEUP_PROMPT_VERSION,
@@ -896,7 +1067,7 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                 run_id = _write_run_row(
                     conn, wakeup_id, decision_iso, wake["source"] or "wakeup",
                     user_input, _audit_output(raw, audit), "ok", error_note,
-                    actual_next)
+                    next_iso)
                 _record_projection(conn, wakeup_id, today, feasible, name_map,
                                    price_map)
                 completed_at = _iso(_now())
@@ -910,14 +1081,18 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
             _finish_leased(conn, job_name, biz_date, owner, "skipped", "重复唤醒")
             return {"status": "skipped", "wakeup_id": wakeup_id, "reason": "duplicate"}
         _finish_leased(conn, job_name, biz_date, owner, "success",
-                       f"actions={len(feasible)} orders={len(order_ids)}")
+                       f"actions={len(feasible)} orders={len(order_ids)} "
+                       f"cancelled={len(cancelled_ids)}")
         return {
             "status": "ok", "wakeup_id": wakeup_id, "run_id": run_id,
             "decision_at": decision_iso, "quote_at": quote_at,
             "actions": feasible, "rejected": rejected,
-            "orders": len(order_ids), "fills": len(events),
-            "next_wakeup_at": next_iso, "fallback": fallback,
-            "error": error_note,
+            "orders": len(order_ids), "cancelled": len(cancelled_ids),
+            "fills": len(events),
+            "next_wakeup_at": next_iso, "next_wakeups_at": next_isos,
+            "next_wakeup_ids": next_ids, "fallback": fallback,
+            "next_reviews_rejected": next_rejected,
+            "research_rounds": len(research_trace), "error": error_note,
         }
     except LeaseLostError as exc:
         log.warning("唤醒租约丢失，停止写入：%s", exc)

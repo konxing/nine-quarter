@@ -16,6 +16,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from .ai_analysis.client import AIClient, AIError
+from .ai_analysis.history import build_history
 from .ai_analysis.prompts import PICK_PROMPT_VERSION
 from .ai_analysis.stock_pick import PickValidationError, build_payload, pick_stocks
 from .config import (
@@ -52,6 +53,7 @@ from .screening.pipeline import run_prescreen
 from .simulation.account import ensure_account, get_account, get_positions, mark_to_market
 from .simulation.broker import create_order, process_pending_orders
 from .simulation.planning import plan_buy
+from .simulation.polling import is_trading_session, next_poll_interval
 
 log = logging.getLogger("nine-quarter.pipeline")
 
@@ -258,8 +260,10 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
             result["market_comment"] = f"{ai_error}，当日不产生选股"
         else:
             try:
-                result = pick_stocks(client, payload, screen["candidates"],
-                                     cfg.max_position_weight)
+                result = pick_stocks(
+                    client, payload, screen["candidates"], cfg.max_position_weight,
+                    history_provider=lambda code, period, limit: build_history(
+                        conn, code, period, limit, as_of=target))
             except PickValidationError as e:
                 ai_status = "failed"
                 ai_error = str(e)
@@ -326,6 +330,7 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
                 "picks": len(result["picks"]), "orders": len(created_orders),
                 "fills": len(fill_events), "review": review_status,
                 "next_wakeup": review_result.get("next_wakeup_at"),
+                "next_wakeups": review_result.get("next_wakeups_at"),
                 "wakeup_fallback": review_result.get("wakeup_fallback"),
                 "total_assets": snap["total_assets"]}
     except DataNotReadyError as e:
@@ -459,6 +464,86 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
         raise
     finally:
         heartbeat.stop()
+
+
+def run_order_poll(conn: sqlite3.Connection, cfg: Settings,
+                   now: dt.datetime | None = None) -> dict:
+    """交易时段限价委托轮询：只处理 pending 委托，无委托不请求行情。
+
+    返回 next_interval，供调度器按“现价离限价的距离”决定下一轮间隔。
+    """
+    tz = ZoneInfo(cfg.timezone)
+    now = now or dt.datetime.now(tz)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=tz)
+    else:
+        now = now.astimezone(tz)
+    max_seconds = max(0.5, float(cfg.order_poll_max_seconds))
+    if not is_trading_session(now, cfg.timezone):
+        return {"status": "skipped", "reason": "非交易时段",
+                "fills": 0, "next_interval": max_seconds}
+    today = now.date().isoformat()
+    try:
+        if not is_trading_day(conn, today):
+            return {"status": "skipped", "reason": "非交易日",
+                    "fills": 0, "next_interval": max_seconds}
+    except ValueError:
+        return {"status": "skipped", "reason": "日历未覆盖",
+                "fills": 0, "next_interval": max_seconds}
+
+    pending = [dict(r) for r in conn.execute(
+        "SELECT * FROM orders WHERE status='pending' ORDER BY id")]
+    if not pending:
+        return {"status": "idle", "reason": "无待成交委托", "fills": 0,
+                "quotes": 0, "next_interval": max_seconds}
+
+    from .data_sources.akshare_source import fetch_realtime
+    codes = sorted({row["code"] for row in pending})
+    bars: dict[str, dict] = {}
+    prices: dict[str, float] = {}
+    missing: list[str] = []
+    for code in codes:
+        rt = fetch_realtime(code)
+        latest = rt.get("latest") if rt else None
+        preclose = rt.get("preclose") if rt else None
+        if latest is None or preclose is None:
+            missing.append(code)
+            continue
+        latest = float(latest)
+        high = max(float(rt.get("high") or latest), latest)
+        low = min(float(rt.get("low") or latest), latest)
+        bars[code] = {
+            "open": latest, "high": high, "low": low, "close": latest,
+            "preclose": float(preclose), "volume": 1, "trade_status": 1, "is_st": 0,
+        }
+        prices[code] = latest
+
+    quote_at = now.isoformat()
+    for bar in bars.values():
+        bar["trade_at"] = quote_at
+    cash = get_account(conn)["cash"]
+    account_assets = cash + sum(
+        pos["shares"] * prices.get(code, pos["avg_cost"])
+        for code, pos in get_positions(conn).items())
+    events = process_pending_orders(
+        conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
+        price_source="realtime_snapshot",
+        max_position_weight=cfg.max_position_weight,
+        chinext_min_assets=cfg.chinext_min_assets,
+        account_total_assets=account_assets,
+        ignore_missing_bars=True)
+    remaining = [dict(r) for r in conn.execute(
+        "SELECT code,side,limit_price FROM orders WHERE status='pending' ORDER BY id")]
+    interval = next_poll_interval(
+        remaining, {code: {"latest": px} for code, px in prices.items()},
+        cfg.order_poll_min_seconds, cfg.order_poll_max_seconds,
+        cfg.order_poll_full_scale_pct)
+    fills = [event for event in events if event.get("action") == "filled"]
+    return {
+        "status": "success", "date": today, "fills": len(fills),
+        "attempts": len(events), "quotes": len(bars), "missing_quotes": missing,
+        "quote_at": quote_at, "next_interval": interval,
+    }
 
 
 def run_morning(conn: sqlite3.Connection, cfg: Settings,
