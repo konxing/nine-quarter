@@ -74,12 +74,26 @@ def compute_indicators(bars: list[dict], min_bars: int = 60) -> dict | None:
     }
 
 
-def market_environment(index_bars: list[dict]) -> dict:
-    """由指数日线判定市场环境：strong/neutral/weak。"""
+MARKET_INDEX_CODE = "sh.000001"
+INDEX_NAMES = {
+    "sh.000001": "上证指数",
+    "sh.000300": "沪深300",
+    "sz.399006": "创业板指",
+}
+
+
+def market_environment(index_bars: list[dict],
+                       index_code: str = MARKET_INDEX_CODE) -> dict:
+    """由指数日线判定市场环境：strong/neutral/weak。
+
+    同时给出当日涨跌 ret_1d 与指数名称，避免把近5日累计误当成今日行情。
+    """
     ind = compute_indicators(index_bars, min_bars=20)
     if ind is None:
         return {"regime": "neutral", "above_ma20": False, "ret_5d": 0.0,
-                "close": None, "ma20": None}
+                "ret_1d": 0.0, "close": None, "ma20": None,
+                "index_code": index_code,
+                "index_name": INDEX_NAMES.get(index_code, index_code)}
     above = ind["above_ma20"]
     r5 = ind["ret_5d"]
     if above and r5 > 0:
@@ -89,4 +103,6 @@ def market_environment(index_bars: list[dict]) -> dict:
     else:
         regime = "neutral"
     return {"regime": regime, "above_ma20": above, "ret_5d": r5,
-            "close": ind["close"], "ma20": ind["ma20"]}
+            "ret_1d": ind["ret_1d"], "close": ind["close"], "ma20": ind["ma20"],
+            "index_code": index_code,
+            "index_name": INDEX_NAMES.get(index_code, index_code)}

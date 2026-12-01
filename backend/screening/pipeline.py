@@ -39,7 +39,7 @@ def run_prescreen(
     min_avg_amount: float = 5e7,
     min_price: float = 2.0,
     exclude_st: bool = True,
-    index_code: str = "sh.000300",
+    index_code: str = "sh.000001",
     lookback_calendar_days: int = 200,
     allow_chinext: bool = True,
 ) -> dict:
@@ -57,7 +57,7 @@ def run_prescreen(
         "WHERE code=? AND date>=? AND date<=? ORDER BY date",
         (index_code, cutoff, expected_date),
     ).fetchall()
-    mkt = market_environment([dict(r) for r in idx_rows])
+    mkt = market_environment([dict(r) for r in idx_rows], index_code=index_code)
 
     passed: list[tuple[str, dict, dict]] = []
     for code, meta in stocks.items():

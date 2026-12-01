@@ -1,7 +1,7 @@
 """AI 提示词：选股、新闻分析、复盘。中文，严格 JSON 输出约束。"""
 from __future__ import annotations
 
-PICK_PROMPT_VERSION = "pick-v4"
+PICK_PROMPT_VERSION = "pick-v5"
 REVIEW_PROMPT_VERSION = "review-v6"
 WAKEUP_PROMPT_VERSION = "wakeup-v5"
 
@@ -25,7 +25,11 @@ PICK_SYSTEM = """你是一名严谨的 A 股短线研究助手，研究周期为
    不要再同时给 picks。取数轮次用尽后必须直接给出最终 JSON。
    行情字段：label/start/end/open/high/low/close/pct_chg/amplitude/volume/amount，
    pct_chg 与 amplitude 均为百分比数值（如 1.25 表示 1.25%）。
-9. 只输出一个合法 JSON 对象，不要任何额外文字、不要代码围栏。
+9. market_env 中 index_name/index_code 标明指数（如上证指数），ret_1d 是当日涨跌，
+   ret_5d 是近 5 个交易日累计涨跌（均为小数比例，0.01 表示 1%）。
+   描述“今天/当日”行情必须依据 ret_1d；不得把 ret_5d 说成今日涨跌，
+   也不得把候选股涨幅当作指数涨幅。当日下跌时不得只依据 ret_5d 称“大盘大涨/强势”。
+10. 只输出一个合法 JSON 对象，不要任何额外文字、不要代码围栏。
 
 最终输出 JSON 结构（只有不再请求数据时使用）：
 {

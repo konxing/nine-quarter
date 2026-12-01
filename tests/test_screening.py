@@ -81,6 +81,21 @@ class TestMarketEnv:
         env = market_environment(make_bars(daily_ret=0.0))
         assert env["regime"] == "neutral"
 
+    def test_reports_today_and_five_day_separately(self):
+        env = market_environment(make_bars(daily_ret=0.01))
+        assert env["ret_1d"] == pytest.approx(0.01, abs=1e-6)
+        assert env["ret_5d"] > env["ret_1d"]
+
+    def test_defaults_to_sse_composite_with_name(self):
+        env = market_environment(make_bars())
+        assert env["index_code"] == "sh.000001"
+        assert env["index_name"] == "上证指数"
+
+    def test_custom_index_code_keeps_name(self):
+        env = market_environment(make_bars(), index_code="sh.000300")
+        assert env["index_code"] == "sh.000300"
+        assert env["index_name"] == "沪深300"
+
 
 class TestFilters:
     def _meta(self, status="1"):

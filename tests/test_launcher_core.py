@@ -471,6 +471,80 @@ class TestProcessWiring:
             core.start_frontend(root, log_path=root / "f.log")
 
 
+class TestPrepareEnvironment:
+    def _venv(self, root):
+        return root / ".venv" / "Scripts" / "python.exe"
+
+    def test_ready_environment_skips_installs_and_build(self, root, monkeypatch):
+        (root / "frontend" / "node_modules" / "next").mkdir(parents=True)
+        build = root / "frontend" / ".next" / "BUILD_ID"
+        build.parent.mkdir(parents=True)
+        build.write_text("build", encoding="utf-8")
+        core.write_frontend_build_stamp(root)
+
+        calls = []
+        logs = []
+        monkeypatch.setattr(core, "ensure_prerequisites", lambda log, stop=None: 0)
+        monkeypatch.setattr(core, "venv_python", lambda path: self._venv(root))
+        monkeypatch.setattr(core, "python_deps_ok", lambda py: True)
+        for name in ("create_venv", "install_python_deps",
+                     "install_node_deps", "build_frontend"):
+            monkeypatch.setattr(
+                core, name,
+                lambda *a, _name=name, **k: calls.append(_name) or 0)
+
+        assert core.prepare_environment(root, logs.append) == 0
+        assert calls == []
+        text = "\n".join(logs)
+        assert "后端依赖已就绪，跳过安装" in text
+        assert "前端依赖已就绪，跳过安装" in text
+        assert "前端构建已是最新，跳过构建" in text
+
+    def test_missing_dependencies_are_installed_in_order(self, root, monkeypatch):
+        calls = []
+        monkeypatch.setattr(core, "ensure_prerequisites", lambda log, stop=None: 0)
+        monkeypatch.setattr(core, "venv_python", lambda path: self._venv(root))
+        monkeypatch.setattr(core, "python_deps_ok", lambda py: False)
+        monkeypatch.setattr(core, "frontend_built", lambda path: False)
+        for name in ("install_python_deps", "install_node_deps", "build_frontend"):
+            monkeypatch.setattr(
+                core, name,
+                lambda *a, _name=name, **k: calls.append(_name) or 0)
+
+        assert core.prepare_environment(root, lambda _msg: None) == 0
+        assert calls == ["install_python_deps", "install_node_deps", "build_frontend"]
+
+    def test_missing_venv_is_created_before_dependency_check(self, root, monkeypatch):
+        calls = []
+        states = iter([None, self._venv(root)])
+        monkeypatch.setattr(core, "ensure_prerequisites", lambda log, stop=None: 0)
+        monkeypatch.setattr(core, "venv_python", lambda path: next(states))
+        monkeypatch.setattr(core, "create_venv",
+                            lambda *a, **k: calls.append("create_venv") or 0)
+        monkeypatch.setattr(core, "python_deps_ok",
+                            lambda py: calls.append("check_deps") or True)
+        (root / "frontend" / "node_modules" / "next").mkdir(parents=True)
+        monkeypatch.setattr(core, "frontend_built", lambda path: True)
+
+        assert core.prepare_environment(root, lambda _msg: None) == 0
+        assert calls == ["create_venv", "check_deps"]
+
+    def test_install_failure_stops_before_frontend_steps(self, root, monkeypatch):
+        calls = []
+        monkeypatch.setattr(core, "ensure_prerequisites", lambda log, stop=None: 0)
+        monkeypatch.setattr(core, "venv_python", lambda path: self._venv(root))
+        monkeypatch.setattr(core, "python_deps_ok", lambda py: False)
+        monkeypatch.setattr(core, "install_python_deps",
+                            lambda *a, **k: calls.append("pip") or -1)
+        monkeypatch.setattr(core, "install_node_deps",
+                            lambda *a, **k: calls.append("npm") or 0)
+        monkeypatch.setattr(core, "build_frontend",
+                            lambda *a, **k: calls.append("build") or 0)
+
+        assert core.prepare_environment(root, lambda _msg: None) == -1
+        assert calls == ["pip"]
+
+
 class TestReadiness:
     def test_wait_ready_rejects_foreign_backend(self, monkeypatch):
         monkeypatch.setattr(core, "http_json", lambda *a, **k: {"name": "other-service"})

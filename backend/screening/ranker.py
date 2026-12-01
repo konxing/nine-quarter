@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 
-RULE_VERSION = "screen-v1.0"
+RULE_VERSION = "screen-v1.1"
 
 # 各分项权重（和为 1.0），公开可审计
 WEIGHTS = {

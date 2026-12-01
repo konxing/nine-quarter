@@ -676,6 +676,39 @@ def build_frontend(root: Path, log, stop=None) -> int:
     return 0
 
 
+def prepare_environment(root: Path, log, stop=None) -> int:
+    """按需准备环境：已安装的依赖和仍然有效的构建都不重复执行。"""
+    root = Path(root)
+    log("检查前置环境（已安装的组件会跳过）…")
+    if ensure_prerequisites(log, stop) != 0:
+        return -1
+    if venv_python(root) is None:
+        log("创建虚拟环境 .venv …")
+        if create_venv(root, log, stop) != 0:
+            return -1
+    py = venv_python(root)
+    if py is None:
+        log("虚拟环境创建失败。")
+        return -1
+    if python_deps_ok(py):
+        log("后端依赖已就绪，跳过安装。")
+    else:
+        log("安装后端依赖（pip install -r requirements.txt）…")
+        if install_python_deps(root, log, stop) != 0:
+            return -1
+    if (root / "frontend" / "node_modules" / "next").exists():
+        log("前端依赖已就绪，跳过安装。")
+    else:
+        log("安装前端依赖（npm ci）…")
+        if install_node_deps(root, log, stop) != 0:
+            return -1
+    if frontend_built(root):
+        log("前端构建已是最新，跳过构建。")
+        return 0
+    log("构建前端生产版本（npm run build）…")
+    return build_frontend(root, log, stop)
+
+
 def init_database(root: Path, log, stop=None) -> int:
     py = venv_python(Path(root))
     if py is None:

@@ -63,12 +63,20 @@ function PicksView() {
                     市场环境：
                     <strong>{trRegime(data.market_env.regime)}</strong>
                     <span className="hint">
-                      （{data.market_env.above_ma20 ? "指数在20日线上方" : "指数在20日线下方"}，
-                      近5日涨跌{" "}
+                      （{data.market_env.index_name || "指数"}
+                      {typeof data.market_env.ret_1d === "number" ? (
+                        <>
+                          ，今日{" "}
+                          <span className={pnlClass(data.market_env.ret_1d)}>
+                            {fmtPctFraction(data.market_env.ret_1d)}
+                          </span>
+                        </>
+                      ) : null}
+                      ，近5日{" "}
                       <span className={pnlClass(data.market_env.ret_5d)}>
                         {fmtPctFraction(data.market_env.ret_5d)}
                       </span>
-                      ）
+                      ；{data.market_env.above_ma20 ? "在20日线上方" : "在20日线下方"}）
                     </span>
                   </span>
                 ) : (

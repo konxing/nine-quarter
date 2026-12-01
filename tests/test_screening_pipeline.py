@@ -99,6 +99,14 @@ class TestPrescreenPipeline:
         assert [c["code"] for c in a["candidates"]] == [c["code"] for c in b["candidates"]]
         assert [c["score"] for c in a["candidates"]] == [c["score"] for c in b["candidates"]]
 
+    def test_default_market_benchmark_is_sse_composite(self, conn):
+        idx = make_bars(daily_ret=0.004, code="sh.000001")
+        seed_index(conn, idx)
+        res = run_prescreen(conn, idx[-1]["date"])
+        assert res["market_env"]["index_code"] == "sh.000001"
+        assert res["market_env"]["index_name"] == "上证指数"
+        assert res["market_env"]["ret_1d"] == pytest.approx(0.004, abs=1e-6)
+
 def test_historical_screen_ignores_future_stock_and_index_bars(conn):
     from backend.screening.pipeline import _load_recent_bars
     earlier = "2026-11-09"

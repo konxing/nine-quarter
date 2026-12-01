@@ -3,6 +3,7 @@
 无显示环境（Tk 不可用）时自动跳过。
 """
 import tkinter as tk
+from types import SimpleNamespace
 
 import pytest
 
@@ -77,6 +78,55 @@ class TestVisuals:
         assert len(app._step_rows) == 4
         assert app._step_rows[1].cget("bg") == CARD_ALT
         assert app._step_rows[0].cget("bg") == CARD
+
+
+class TestScrollablePanels:
+    def test_left_panel_is_hosted_in_scrollable_canvas(self, app):
+        assert app.panel.master is app._left_canvas
+        assert app._left_canvas.cget("yscrollcommand")
+        assert app.log_text.cget("yscrollcommand")
+        assert app.log_scroll.winfo_manager() == "pack"
+
+    def test_left_wheel_scrolls_when_content_overflows(self, app, monkeypatch):
+        calls = []
+        monkeypatch.setattr(app._left_canvas, "bbox", lambda *a: (0, 0, 400, 800))
+        monkeypatch.setattr(app._left_canvas, "winfo_height", lambda: 300)
+        monkeypatch.setattr(app._left_canvas, "yview_scroll",
+                            lambda *a: calls.append(a))
+
+        assert app._on_left_wheel(SimpleNamespace(delta=-120)) == "break"
+        assert calls == [(1, "units")]
+        assert app._on_left_wheel(SimpleNamespace(delta=120)) == "break"
+        assert calls[-1] == (-1, "units")
+
+    def test_left_wheel_ignored_when_content_fits(self, app, monkeypatch):
+        calls = []
+        monkeypatch.setattr(app._left_canvas, "bbox", lambda *a: (0, 0, 400, 200))
+        monkeypatch.setattr(app._left_canvas, "winfo_height", lambda: 300)
+        monkeypatch.setattr(app._left_canvas, "yview_scroll",
+                            lambda *a: calls.append(a))
+
+        assert app._on_left_wheel(SimpleNamespace(delta=-120)) is None
+        assert calls == []
+
+    def test_scrollbar_toggles_with_content_height(self, app, monkeypatch):
+        monkeypatch.setattr(app._left_canvas, "bbox", lambda *a: (0, 0, 400, 800))
+        monkeypatch.setattr(app._left_canvas, "winfo_height", lambda: 300)
+        app._sync_left_scroll()
+        assert app._left_scroll.winfo_manager() == "grid"
+
+        monkeypatch.setattr(app._left_canvas, "bbox", lambda *a: (0, 0, 400, 200))
+        app._sync_left_scroll()
+        assert app._left_scroll.winfo_manager() == ""
+
+    def test_all_left_panel_children_receive_wheel_binding(self, app, tmp_path):
+        app._apply_status(_status(tmp_path), initial=True)
+        app.update()
+        assert app.panel.bind("<MouseWheel>")
+        for card in app.panel.winfo_children():
+            assert card.bind("<MouseWheel>")
+            for child in card.winfo_children():
+                assert child.bind("<MouseWheel>")
 
 
 class TestWizard:

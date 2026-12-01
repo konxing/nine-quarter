@@ -72,6 +72,52 @@ class App(tk.Tk):
                       disabledforeground=SUB)
         return b
 
+    def _fit_left_panel(self, event):
+        self._left_canvas.itemconfigure(self._left_window, width=event.width)
+        self._sync_left_scroll()
+
+    def _sync_left_scroll(self, _event=None):
+        """内容超出可视高度时显示滚动条，否则隐藏，避免空滚动条占位。"""
+        try:
+            bbox = self._left_canvas.bbox("all")
+            if not bbox:
+                return
+            self._left_canvas.configure(scrollregion=bbox)
+            need = bbox[3] > self._left_canvas.winfo_height() + 1
+            shown = bool(self._left_scroll.winfo_manager())
+            if need and not shown:
+                self._left_scroll.grid(row=0, column=1, sticky="ns")
+            elif not need and shown:
+                self._left_scroll.grid_remove()
+        except tk.TclError:
+            pass
+
+    def _on_left_wheel(self, event):
+        try:
+            bbox = self._left_canvas.bbox("all")
+            if not bbox or bbox[3] <= self._left_canvas.winfo_height():
+                return None
+        except tk.TclError:
+            return None
+        delta = int(getattr(event, "delta", 0))
+        if delta == 0:
+            return None
+        steps = max(1, abs(delta) // 120) * (-1 if delta > 0 else 1)
+        self._left_canvas.yview_scroll(steps, "units")
+        return "break"
+
+    def _bind_left_wheel(self, widget=None):
+        """Tk 的滚轮只发给指针下的控件，需要给左栏全部子控件补绑定。"""
+        widget = widget if widget is not None else self.panel
+        widget.bind("<MouseWheel>", self._on_left_wheel)
+        for child in widget.winfo_children():
+            self._bind_left_wheel(child)
+        if widget is self.panel:
+            try:
+                self.after_idle(self._sync_left_scroll)
+            except tk.TclError:
+                pass
+
     def _build(self):
         head = tk.Frame(self, bg=BG)
         head.pack(fill="x", padx=22, pady=(18, 10))
@@ -84,9 +130,28 @@ class App(tk.Tk):
 
         body = tk.Frame(self, bg=BG)
         body.pack(fill="both", expand=True, padx=22)
-        self.left = tk.Frame(body, bg=BG, width=430)
+        self.left = tk.Frame(body, bg=BG, width=446)
         self.left.pack(side="left", fill="both", expand=False)
         self.left.pack_propagate(False)
+        self.left.grid_rowconfigure(0, weight=1)
+        self.left.grid_columnconfigure(0, weight=1)
+
+        self._left_canvas = tk.Canvas(self.left, bg=BG, bd=0,
+                                      highlightthickness=0)
+        self._left_scroll = tk.Scrollbar(
+            self.left, orient="vertical", command=self._left_canvas.yview,
+            width=10, bg=CARD_ALT, troughcolor=BG, activebackground=ACCENT,
+            highlightthickness=0, bd=0, relief="flat")
+        self._left_canvas.configure(yscrollcommand=self._left_scroll.set)
+        self._left_canvas.grid(row=0, column=0, sticky="nsew")
+        self._left_scroll.grid(row=0, column=1, sticky="ns")
+        self.panel = tk.Frame(self._left_canvas, bg=BG)
+        self._left_window = self._left_canvas.create_window(
+            (0, 0), window=self.panel, anchor="nw")
+        self.panel.bind("<Configure>", self._sync_left_scroll)
+        self._left_canvas.bind("<Configure>", self._fit_left_panel)
+        self._left_canvas.bind("<MouseWheel>", self._on_left_wheel)
+
         right = tk.Frame(body, bg=BG)
         right.pack(side="left", fill="both", expand=True, padx=(16, 0))
 
@@ -97,14 +162,19 @@ class App(tk.Tk):
         self._label(bar, "运行日志", size=11, bold=True).pack(side="left")
         self._button(bar, "清空", lambda: self.log_text.delete("1.0", "end"),
                      width=6).pack(side="right")
-        self.log_text = tk.Text(logcard, bg="#0b121c", fg="#c9d6e6", bd=0,
+        logbody = tk.Frame(logcard, bg=CARD)
+        logbody.pack(fill="both", expand=True, padx=(12, 10), pady=(0, 12))
+        self.log_text = tk.Text(logbody, bg="#0b121c", fg="#c9d6e6", bd=0,
                                 font=(LOG_FONT, 9), wrap="word", height=10,
                                 insertbackground=TEXT, padx=12, pady=10)
-        self.log_text.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.log_scroll = tk.Scrollbar(
+            logbody, orient="vertical", command=self.log_text.yview,
+            width=10, bg=CARD_ALT, troughcolor="#0b121c",
+            activebackground=ACCENT, highlightthickness=0, bd=0, relief="flat")
+        self.log_text.configure(yscrollcommand=self.log_scroll.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        self.log_scroll.pack(side="right", fill="y", padx=(6, 0))
         self.log_text.configure(state="disabled")
-
-        self.panel = tk.Frame(self.left, bg=BG)
-        self.panel.pack(fill="both", expand=True)
 
         foot = tk.Frame(self, bg=BG)
         foot.pack(fill="x", padx=22, pady=12)
@@ -198,6 +268,7 @@ class App(tk.Tk):
         else:
             self._mode_label.configure(text="控制台")
             self._render_console(st)
+        self._bind_left_wheel()
 
     # ---------- 首次引导 ----------
 
@@ -352,6 +423,7 @@ class App(tk.Tk):
             for w in self.panel.winfo_children():
                 w.destroy()
             self._render_wizard(st)
+            self._bind_left_wheel()
 
     # ---------- 任务 ----------
 
@@ -385,23 +457,9 @@ class App(tk.Tk):
         self.log("已请求中止…")
 
     def _task_env(self):
-        def job(log, stop):
-            log("检查前置环境，缺失时通过 winget 自动安装…")
-            if core.ensure_prerequisites(log, stop) != 0:
-                return -1
-            if core.venv_python(self.root_dir) is None:
-                log("创建虚拟环境 .venv …")
-                if core.create_venv(self.root_dir, log, stop) != 0:
-                    return -1
-            log("安装后端依赖（pip install -r requirements.txt）…")
-            if core.install_python_deps(self.root_dir, log, stop) != 0:
-                return -1
-            log("安装前端依赖（npm ci）…")
-            if core.install_node_deps(self.root_dir, log, stop) != 0:
-                return -1
-            log("构建前端生产版本（npm run build）…")
-            return core.build_frontend(self.root_dir, log, stop)
-        self._run("环境准备", job, self._after_env)
+        self._run("环境准备",
+                  lambda log, stop: core.prepare_environment(self.root_dir, log, stop),
+                  self._after_env)
 
     def _after_env(self, rc):
         if rc != 0:

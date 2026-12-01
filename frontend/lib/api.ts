@@ -146,8 +146,12 @@ export interface DailyDecision {
 export interface MarketEnv {
   regime: "strong" | "neutral" | "weak" | string;
   above_ma20: boolean;
-  /** 小数比例 */
+  /** 当日涨跌，小数比例；旧记录可能缺失 */
+  ret_1d?: number | null;
+  /** 近5个交易日累计涨跌，小数比例 */
   ret_5d: number;
+  index_code?: string;
+  index_name?: string;
 }
 
 export interface PicksResponse {
