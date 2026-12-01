@@ -27,7 +27,6 @@ import {
   fmtSignedMoney,
   fmtWeight,
   pnlClass,
-  trOrderStatus,
   trPositionAction,
   trSide,
 } from "@/lib/format";
@@ -46,7 +45,7 @@ export default function PortfolioPage() {
         if (e instanceof ApiError && e.status === 404) return null;
         throw e;
       }),
-      getOrders(undefined, 100),
+      getOrders("pending", 100),
       getTrades(100),
       getWakeups(50),
     ]);
@@ -207,9 +206,9 @@ export default function PortfolioPage() {
           )}
 
           <div className="card">
-            <h2>模拟订单（最近 {data.orders.length} 条）</h2>
+            <h2>待成交订单（{data.orders.length} 条）</h2>
             {data.orders.length === 0 ? (
-              <p className="hint">暂无模拟订单</p>
+              <p className="hint">暂无待成交订单</p>
             ) : (
               <div className="table-wrap">
                 <table>
@@ -219,13 +218,10 @@ export default function PortfolioPage() {
                       <th>决策日期</th>
                       <th>代码 / 名称</th>
                       <th>方向</th>
-                      <th>状态</th>
                       <th className="num">目标仓位</th>
                       <th className="num">计划股数</th>
                       <th className="num">参考价</th>
                       <th className="num">限价</th>
-                      <th>成交（日期 / 价 / 股数）</th>
-                      <th className="num">费用</th>
                       <th className="num">等待天数</th>
                       <th>原因</th>
                     </tr>
@@ -241,21 +237,10 @@ export default function PortfolioPage() {
                         <td className={o.side === "buy" ? "up" : "down"}>
                           {trSide(o.side)}
                         </td>
-                        <td>
-                          <span className={`badge badge-${o.status}`}>
-                            {trOrderStatus(o.status)}
-                          </span>
-                        </td>
                         <td className="num">{fmtWeight(o.target_weight)}</td>
                         <td className="num">{fmtInt(o.planned_shares)}</td>
                         <td className="num">{fmtNum(o.ref_price)}</td>
                         <td className="num">{fmtNum(o.limit_price)}</td>
-                        <td>
-                          {o.status === "filled"
-                            ? `${o.filled_date || DASH} / ${fmtNum(o.filled_price)} / ${fmtInt(o.filled_shares)}`
-                            : DASH}
-                        </td>
-                        <td className="num">{fmtMoney(o.fees)}</td>
                         <td className="num">{o.wait_days}</td>
                         <td className="cell-comment" title={o.reason}>
                           {o.reason || DASH}
