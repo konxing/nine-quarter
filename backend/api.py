@@ -255,13 +255,15 @@ def trades(limit: int = 100):
 
 @router.get("/wakeups")
 def wakeups(limit: int = 50):
-    """AI 自调度唤醒排表：计划时间、状态、来源、原因与最近一次执行记录。"""
+    """AI 自调度唤醒排表：只返回待执行/执行中，不展示已完成历史。"""
     conn = _conn()
     try:
         ws = _rows(
             conn,
             "SELECT id,scheduled_at,status,source,reason,last_error,created_at,"
-            "completed_at FROM ai_wakeups ORDER BY id DESC LIMIT ?", (limit,))
+            "completed_at FROM ai_wakeups "
+            "WHERE status IN ('pending','running') "
+            "ORDER BY scheduled_at ASC, id ASC LIMIT ?", (limit,))
         for w in ws:
             run = conn.execute(
                 "SELECT id,run_at,status,error,next_review_at FROM ai_review_runs "

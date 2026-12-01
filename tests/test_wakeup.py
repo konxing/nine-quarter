@@ -703,6 +703,23 @@ def test_ai_failure_writes_failed_run_and_creates_retry_wake(conn, cfg, monkeypa
     assert scheduled - attempted == timedelta(minutes=cfg.wakeup_retry_minutes)
 
 
+def test_retry_respects_pending_cap(conn, cfg, monkeypatch):
+    cfg.wakeup_max_pending = 1
+    seed_screen(conn)
+    existing = seed_wake(conn, NOW + timedelta(hours=1))
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    result = run_result(conn, watcher, cfg, FakeClient(error=AIError("接口断开")),
+                        monkeypatch, clock=FakeClock(), quotes=QuoteFeed({}))
+
+    assert result["status"] == "failed"
+    assert result["retry_wakeup_id"] is None
+    assert [r["id"] for r in conn.execute(
+        "SELECT id FROM ai_wakeups WHERE status='pending'")] == [existing]
+    run = conn.execute("SELECT raw_output FROM ai_review_runs").fetchone()
+    assert any("上限" in reason for reason in
+               json.loads(run["raw_output"])["audit"]["retry_rejected"])
+
+
 def test_no_ai_client_fails_terminal_without_retry_chain(conn, cfg, monkeypatch):
     seed_screen(conn)
     watcher = seed_wake(conn, NOW - timedelta(minutes=1))
@@ -1315,6 +1332,7 @@ def test_settings_expose_wakeup_knobs():
     s = Settings()
     assert s.wakeup_retry_minutes == 30
     assert s.wakeup_lease_seconds > 0
+    assert s.wakeup_max_pending == 5
 
 
 def test_scheduler_registers_minute_wakeup_job(tmp_path, monkeypatch):
@@ -1628,3 +1646,104 @@ def test_wakeup_research_round_uses_local_history_and_audits(
     audit = json.loads(run["raw_output"])["audit"]
     assert audit["research"][0]["requests"][0]["period"] == "week"
     assert audit["research"][0]["data"][0]["bars"][0]["close"] == 10.2
+
+
+def test_wakeup_input_lists_existing_schedule_and_skips_automatic_fallback(
+        conn, cfg, monkeypatch):
+    seed_screen(conn)
+    first = seed_wake(conn, NOW + timedelta(minutes=30), reason="已有排表 A")
+    second = seed_wake(conn, NOW + timedelta(hours=2), reason="已有排表 B")
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": []})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({}))
+    assert result["status"] == "ok"
+    assert result["fallback"] is False
+    assert result["next_wakeups_at"] == []
+    payload = json.loads(client.calls[0][1])
+    assert {w["id"] for w in payload["scheduled_wakeups"]} == {first, second}
+    assert conn.execute(
+        "SELECT COUNT(*) n FROM ai_wakeups WHERE status='pending'"
+    ).fetchone()["n"] == 2
+
+
+def test_empty_next_reviews_means_no_addition(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [], "next_reviews": []})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({}))
+    assert result["status"] == "ok"
+    assert result["fallback"] is False
+    assert result["next_wakeups_at"] == []
+    assert conn.execute(
+        "SELECT COUNT(*) n FROM ai_wakeups WHERE status='pending'"
+    ).fetchone()["n"] == 0
+
+
+def test_scheduler_dedupes_against_existing_pending_time(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    target = NOW + timedelta(minutes=30)
+    existing = seed_wake(conn, target, reason="已有同一时间")
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [], "next_reviews": [
+        {"next_review_at": target.isoformat()}]})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({}))
+    assert result["status"] == "ok"
+    assert result["next_wakeups_at"] == []
+    rows = conn.execute(
+        "SELECT id FROM ai_wakeups WHERE status='pending'").fetchall()
+    assert [r["id"] for r in rows] == [existing]
+    assert result["next_reviews_rejected"]
+
+
+def test_scheduler_respects_total_pending_cap(conn, cfg, monkeypatch):
+    cfg.wakeup_max_pending = 3
+    seed_screen(conn)
+    seed_wake(conn, NOW + timedelta(minutes=20), reason="已有 1")
+    seed_wake(conn, NOW + timedelta(minutes=40), reason="已有 2")
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [], "next_reviews": [
+        {"after_minutes": 60}, {"after_minutes": 90},
+        {"after_minutes": 120}]})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({}))
+    assert result["status"] == "ok"
+    assert len(result["next_wakeups_at"]) == 1
+    assert conn.execute(
+        "SELECT COUNT(*) n FROM ai_wakeups WHERE status='pending'"
+    ).fetchone()["n"] == 3
+    assert any("上限" in item for item in result["next_reviews_rejected"])
+
+
+def test_review_invalid_nonempty_schedule_uses_fallback(tmp_path):
+    c = _review_conn()
+    try:
+        client = FakeClient({**_REVIEW, "next_reviews": ["无效时间"]})
+        result = run_review(c, client, "2026-11-30", "2026-11-27", tmp_path,
+                            now=NOW)
+        assert result["ai_status"] == "ok"
+        assert datetime.fromisoformat(result["next_wakeup_at"]) == NOW + timedelta(hours=1)
+        assert result["next_wakeup_rejected"]
+    finally:
+        c.close()
+
+
+def test_review_input_lists_existing_schedule_and_avoids_new_wake(tmp_path):
+    c = _review_conn()
+    try:
+        existing = seed_wake(c, NOW + timedelta(minutes=30), reason="已有排表")
+        client = FakeClient(dict(_REVIEW))
+        result = run_review(c, client, "2026-11-30", "2026-11-27", tmp_path,
+                            now=NOW)
+        assert result["ai_status"] == "ok"
+        payload = json.loads(client.calls[0][1])
+        assert [w["id"] for w in payload["scheduled_wakeups"]] == [existing]
+        assert result["next_wakeup_at"] is None
+        assert result["next_wakeups_at"] == []
+        assert c.execute(
+            "SELECT COUNT(*) n FROM ai_wakeups WHERE status='pending'"
+        ).fetchone()["n"] == 1
+    finally:
+        c.close()

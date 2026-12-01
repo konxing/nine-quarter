@@ -145,24 +145,37 @@ def parse_next_reviews(raw: dict, now: dt.datetime, *,
                        min_after_minutes: int = MIN_AFTER_MINUTES,
                        max_after_days: int = MAX_AFTER_DAYS,
                        default_minutes: int = DEFAULT_AFTER_MINUTES,
-                       max_reviews: int = MAX_NEXT_REVIEWS
+                       max_reviews: int = MAX_NEXT_REVIEWS,
+                       fallback_allowed: bool = True
                        ) -> tuple[list[dt.datetime], bool, list[str]]:
-    """解析 1~5 个下次时点；兼容单个 next_review。
+    """解析 0~5 个下次时点；兼容单个 next_review。
 
-    返回 ``(scheduled_times, fallback, rejected)``。无效项跳过；全部无效或
-    缺失时用 now+60 分钟兜底并标记 fallback；重复到分钟的时点自动去重。
+    返回 ``(scheduled_times, fallback, rejected)``。显式空数组表示不新增；
+    缺失或全部无效时，仅在 ``fallback_allowed`` 为真时使用 60 分钟兜底。
+    已有待执行排表时传 False，避免每次唤醒都机械追加一条兜底。
     """
     now = _to_shanghai(now)
     fallback_at = now + dt.timedelta(minutes=default_minutes)
+
+    def no_new(rejected: list[str]) -> tuple[list[dt.datetime], bool, list[str]]:
+        reason = "已有待执行唤醒，不再追加兜底"
+        return [], False, rejected + [reason]
+
     if not isinstance(raw, dict):
+        if not fallback_allowed:
+            return no_new([])
         return [fallback_at], True, ["未提供下次唤醒时间"]
     if isinstance(raw.get("next_reviews"), list):
         specs = raw["next_reviews"]
         label = "next_reviews"
+        if not specs:
+            return [], False, ["next_reviews 为空：不新增"]
     elif isinstance(raw.get("next_review"), dict):
         specs = [raw["next_review"]]
         label = "next_review"
     else:
+        if not fallback_allowed:
+            return no_new([])
         return [fallback_at], True, ["未提供下次唤醒时间"]
 
     valid: list[dt.datetime] = []
@@ -185,7 +198,9 @@ def parse_next_reviews(raw: dict, now: dt.datetime, *,
         seen.add(key)
         valid.append(target)
     if not valid:
-        return [fallback_at], True, rejected or [f"{label} 无有效时间"]
+        if fallback_allowed:
+            return [fallback_at], True, rejected or [f"{label} 无有效时间"]
+        return no_new(rejected)
     valid.sort()
     return valid, False, rejected
 
@@ -234,6 +249,72 @@ def schedule_wakeup(conn: sqlite3.Connection, scheduled_at: dt.datetime | str,
     if commit:
         conn.commit()
     return int(cur.lastrowid)
+
+
+def pending_wakeups(conn: sqlite3.Connection, exclude_id: int | None = None,
+                    limit: int = 50) -> list[dict]:
+    """已有待执行排表（送给 AI 的上下文；当前正在执行的唤醒排除）。"""
+    rows = conn.execute(
+        "SELECT id,scheduled_at,source,reason FROM ai_wakeups "
+        "WHERE status='pending' ORDER BY scheduled_at, id").fetchall()
+    out = [dict(r) for r in rows
+           if exclude_id is None or r["id"] != exclude_id]
+    out.sort(key=lambda item: _parse_time(item["scheduled_at"])
+             or dt.datetime.min.replace(tzinfo=dt.timezone.utc))
+    return out[:max(0, int(limit))]
+
+
+def _minute_key(value) -> str:
+    try:
+        parsed = _to_shanghai(value)
+    except (TypeError, ValueError, OverflowError):
+        return str(value)
+    return parsed.replace(second=0, microsecond=0).isoformat()
+
+
+def schedule_wakeups(conn: sqlite3.Connection, times: list[dt.datetime],
+                     source: str, reason_prefix: str, *,
+                     max_pending: int, fallback: bool = False,
+                     open_time: str = DEFER_OPEN_TIME
+                     ) -> tuple[list[int], list[str], list[str]]:
+    """统一新增排程：对已有 pending 去重，并限制全局待执行总数。
+
+    返回 ``(ids, scheduled_isos, rejected)``。``reason_prefix`` 用于普通排程；
+    fallback=True 时使用固定的 60 分钟兜底原因。
+    """
+    existing = pending_wakeups(conn, limit=1000)
+    if fallback and existing:
+        return [], [], ["已有待执行唤醒，不再追加兜底"]
+    existing_keys = {_minute_key(item["scheduled_at"]) for item in existing}
+    remaining = max(0, int(max_pending) - len(existing))
+    ids: list[int] = []
+    isos: list[str] = []
+    rejected: list[str] = []
+    for index, scheduled_at in enumerate(times, 1):
+        planned = _defer_to_next_open(conn, scheduled_at, open_time)
+        key = _minute_key(planned)
+        if key in existing_keys:
+            rejected.append(f"第 {index} 项：与已有待执行唤醒时间重复")
+            continue
+        if remaining <= 0:
+            rejected.append(
+                f"第 {index} 项：已有 {len(existing)} 个待执行唤醒，"
+                f"达到上限 {max_pending}，不再新增")
+            continue
+        reason = ("唤醒未给出有效下次时间，60 分钟兜底" if fallback else
+                  reason_prefix)
+        if len(times) > 1:
+            reason = f"{reason} {index}/{len(times)}"
+        wake_id = schedule_wakeup(conn, planned, source, reason, commit=False,
+                                  open_time=open_time)
+        actual = conn.execute(
+            "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
+            (wake_id,)).fetchone()["scheduled_at"]
+        ids.append(wake_id)
+        isos.append(actual)
+        existing_keys.add(key)
+        remaining -= 1
+    return ids, isos, rejected
 
 
 def _lease_active(conn: sqlite3.Connection, wakeup_id: int,
@@ -594,6 +675,7 @@ def _build_input(conn, cfg: Settings, wakeup_id: int, client,
         "pending_orders": [dict(r) for r in conn.execute(
             "SELECT id,decision_date,code,name,side,limit_price,planned_shares,reason "
             "FROM orders WHERE status='pending' ORDER BY id")],
+        "scheduled_wakeups": pending_wakeups(conn, exclude_id=wakeup_id),
         "candidates": candidate_rows,
         "quotes": quotes,
         "allowed_codes": {
@@ -606,6 +688,7 @@ def _build_input(conn, cfg: Settings, wakeup_id: int, client,
             "max_after_days": cfg.wakeup_max_after_days,
             "default_after_minutes": cfg.wakeup_default_minutes,
             "max_next_reviews": MAX_NEXT_REVIEWS,
+            "max_pending_wakeups": cfg.wakeup_max_pending,
             "research_max_rounds": MAX_ROUNDS,
             "research_max_requests_per_round": MAX_REQUESTS_PER_ROUND,
             "sell_requires_t1": True,
@@ -749,10 +832,6 @@ def _record_failure(conn, cfg: Settings, wakeup_id: int, job_name: str,
                 raise _AbortRun("唤醒已结束")
             if _run_exists(conn, wakeup_id):
                 raise _AbortRun("该唤醒已有复盘记录")
-            run_id = _write_run_row(
-                conn, wakeup_id, attempted_iso, "wakeup", payload or {},
-                _audit_output(raw if raw is not None else "", audit),
-                "failed", error, "")
             cur = conn.execute(
                 "UPDATE ai_wakeups SET status='failed', last_error=?, "
                 "completed_at=? WHERE id=? AND status='running'",
@@ -760,16 +839,19 @@ def _record_failure(conn, cfg: Settings, wakeup_id: int, job_name: str,
             if cur.rowcount != 1:
                 raise _AbortRun("唤醒状态已被其他执行者改变")
             if schedule_retry:
-                retry_at = _defer_to_next_open(
-                    conn,
-                    attempted + dt.timedelta(minutes=cfg.wakeup_retry_minutes),
-                    cfg.wakeup_open_time)
-                retry_wakeup_id = schedule_wakeup(
-                    conn, retry_at, "retry", f"唤醒 #{wakeup_id} 失败重试",
-                    commit=False, open_time=cfg.wakeup_open_time)
-                retry_iso = conn.execute(
-                    "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
-                    (retry_wakeup_id,)).fetchone()["scheduled_at"]
+                retry_at = attempted + dt.timedelta(minutes=cfg.wakeup_retry_minutes)
+                retry_ids, retry_times, retry_rejected = schedule_wakeups(
+                    conn, [retry_at], "retry", f"唤醒 #{wakeup_id} 失败重试",
+                    max_pending=cfg.wakeup_max_pending, open_time=cfg.wakeup_open_time)
+                if retry_ids:
+                    retry_wakeup_id = retry_ids[0]
+                    retry_iso = retry_times[0]
+                if retry_rejected:
+                    audit["retry_rejected"] = retry_rejected
+            run_id = _write_run_row(
+                conn, wakeup_id, attempted_iso, "wakeup", payload or {},
+                _audit_output(raw if raw is not None else "", audit),
+                "failed", error, "")
     except _AbortRun:
         _finish_leased(conn, job_name, biz_date, owner, "skipped", "重复唤醒")
         return {"status": "skipped", "wakeup_id": wakeup_id,
@@ -896,11 +978,13 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                 continue
             feasible.append(action)
 
+        has_existing = bool(payload.get("scheduled_wakeups"))
         scheduled_times, fallback, next_rejected = parse_next_reviews(
             raw, decision_at,
             min_after_minutes=cfg.wakeup_min_after_minutes,
             max_after_days=cfg.wakeup_max_after_days,
-            default_minutes=cfg.wakeup_default_minutes)
+            default_minutes=cfg.wakeup_default_minutes,
+            fallback_allowed=not has_existing)
         next_iso = ""
         next_ids: list[int] = []
         next_isos: list[str] = []
@@ -1025,29 +1109,14 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
 
                 error_note = "；".join(rejected)[:2000]
                 next_source = "fallback" if fallback else "wakeup"
-                scheduled_keys: set[str] = set()
-                for index, scheduled_at in enumerate(scheduled_times, 1):
-                    planned = _defer_to_next_open(
-                        conn, scheduled_at, cfg.wakeup_open_time)
-                    key = planned.replace(second=0, microsecond=0).isoformat()
-                    if key in scheduled_keys:
-                        next_rejected.append(
-                            f"next_reviews 第 {index} 项：顺延后与已安排时间重复")
-                        continue
-                    scheduled_keys.add(key)
-                    next_reason = (
-                        "唤醒未给出有效下次时间，60 分钟兜底" if fallback else
-                        f"AI 唤醒 #{wakeup_id} 安排下次复盘 "
-                        f"{index}/{len(scheduled_times)}")
-                    next_id = schedule_wakeup(
-                        conn, planned, next_source, next_reason, commit=False,
-                        open_time=cfg.wakeup_open_time)
-                    actual_next = conn.execute(
-                        "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
-                        (next_id,)).fetchone()["scheduled_at"]
-                    next_ids.append(next_id)
-                    next_isos.append(actual_next)
+                next_ids, next_isos, schedule_rejected = schedule_wakeups(
+                    conn, scheduled_times, next_source,
+                    f"AI 唤醒 #{wakeup_id} 安排下次复盘",
+                    max_pending=cfg.wakeup_max_pending,
+                    fallback=fallback, open_time=cfg.wakeup_open_time)
+                next_rejected.extend(schedule_rejected)
                 next_iso = next_isos[0] if next_isos else ""
+                fallback = fallback and bool(next_ids)
                 audit = {
                     "wakeup_id": wakeup_id,
                     "decision_at": decision_iso,

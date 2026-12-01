@@ -93,6 +93,9 @@ class Settings:
         default_factory=lambda: os.environ.get("WAKEUP_OPEN_TIME", "09:35"))
     wakeup_lease_seconds: int = field(
         default_factory=lambda: _i("WAKEUP_LEASE_SECONDS", 1800))
+    # 全局待执行唤醒上限，防止多个唤醒链各自追加导致排表膨胀。
+    wakeup_max_pending: int = field(
+        default_factory=lambda: _bounded_i("WAKEUP_MAX_PENDING", 5, 1, 20))
 
     # 调度（北京时间）
     timezone: str = "Asia/Shanghai"

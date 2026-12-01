@@ -316,7 +316,9 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
         review_status = None
         review_result: dict = {}
         if prev:
-            rv = run_review(conn, client or _NoAIClient(), target, prev, cfg.reports_dir)
+            rv = run_review(conn, client or _NoAIClient(), target, prev,
+                            cfg.reports_dir,
+                            wakeup_max_pending=cfg.wakeup_max_pending)
             review_status = rv["ai_status"]
             review_result = rv
 

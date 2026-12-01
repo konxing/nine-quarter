@@ -52,7 +52,7 @@ export default function PortfolioPage() {
     ]);
     return { account, orders: ordersRes.orders, trades: tradesRes.trades,
              wakeups: wakeupsRes.wakeups };
-  }, []);
+  }, [], 30000);
 
   const snapshots = sortSnapshots(data?.account?.snapshots ?? []);
   const latest: AccountSnapshot | null =
@@ -68,7 +68,7 @@ export default function PortfolioPage() {
       {loading ? <Loading /> : null}
       {error ? <ErrorBox message={error} /> : null}
 
-      {!loading && !error && data ? (
+      {!loading && data ? (
         <>
           {data.account === null ? (
             <Empty text="模拟账户未初始化，暂无账户数据" />
@@ -711,6 +711,88 @@ function PortfolioChart({
   );
 }
 
+interface WakeupActionView {
+  code: string;
+  action: string;
+  weight: number | null;
+  limitPrice: number | null;
+  side: string;
+  reason: string;
+}
+
+interface WakeupRunView {
+  actions: WakeupActionView[];
+  cancelled: number;
+  rejected: string[];
+}
+
+function _record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseWakeupRun(review: AIReviewRun | null): WakeupRunView | null {
+  if (!review?.raw_output) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(review.raw_output);
+  } catch {
+    return null;
+  }
+  const root = _record(parsed);
+  if (!root) return null;
+  const output = _record(root.output) ?? root;
+  const audit = _record(root.audit) ?? {};
+  const actions = (Array.isArray(output.actions) ? output.actions : [])
+    .map((item) => {
+      const a = _record(item);
+      if (!a || typeof a.code !== "string" || typeof a.action !== "string") {
+        return null;
+      }
+      return {
+        code: a.code,
+        action: a.action,
+        weight:
+          typeof a.weight === "number" && Number.isFinite(a.weight)
+            ? a.weight
+            : null,
+        limitPrice:
+          typeof a.limit_price === "number" && Number.isFinite(a.limit_price)
+            ? a.limit_price
+            : null,
+        side: typeof a.side === "string" ? a.side : "",
+        reason: typeof a.reason === "string" ? a.reason : "",
+      };
+    })
+    .filter((a): a is WakeupActionView => a !== null);
+  const cancelled = Array.isArray(audit.cancelled_order_ids)
+    ? audit.cancelled_order_ids.length
+    : 0;
+  const rejected = (Array.isArray(audit.rejected_actions)
+    ? audit.rejected_actions
+    : []
+  ).map((item) => String(item));
+  return { actions, cancelled, rejected };
+}
+
+function trWakeupAction(action: string): string {
+  switch (action) {
+    case "buy":
+      return "买入";
+    case "sell":
+      return "卖出";
+    case "reduce":
+      return "减仓";
+    case "hold":
+      return "持有";
+    case "cancel":
+      return "撤单";
+    default:
+      return action;
+  }
+}
+
 function AIWakeupCard({
   wakeup,
   review,
@@ -718,11 +800,12 @@ function AIWakeupCard({
   wakeup: AIWakeup | null;
   review: AIReviewRun | null;
 }) {
+  const runView = parseWakeupRun(review);
   return (
     <div className="card ai-wakeup-card">
       <div className="card-heading-row">
         <h2>AI 唤醒状态</h2>
-        <span className="hint">仅展示后端调度与复盘记录，不包含原始 AI JSON</span>
+        <span className="hint">展示下次计划、本轮 AI 决策与被拒原因，不展示原始 AI JSON</span>
       </div>
       <div className="wakeup-grid">
         <section aria-label="下次 AI 唤醒">
@@ -766,10 +849,10 @@ function AIWakeupCard({
           )}
         </section>
 
-        <section aria-label="最近一次 AI 唤醒复盘">
-          <h3>最近一次唤醒复盘</h3>
+        <section aria-label="最近一次 AI 唤醒">
+          <h3>最近一次唤醒</h3>
           {review === null ? (
-            <p className="hint wakeup-empty">暂无 AI 唤醒复盘记录</p>
+            <p className="hint wakeup-empty">暂无 AI 唤醒记录</p>
           ) : (
             <div className="wakeup-details">
               <div className="wakeup-primary">
@@ -784,15 +867,59 @@ function AIWakeupCard({
                   <dt>触发方式</dt>
                   <dd>{trWakeupSource(review.trigger)}</dd>
                 </div>
+                <div>
+                  <dt>本轮 AI 提议</dt>
+                  <dd>
+                    {runView === null ? (
+                      <span className="hint">无法解析本次决策摘要</span>
+                    ) : runView.actions.length === 0 ? (
+                      <span className="hint">AI 本轮未提出交易动作</span>
+                    ) : (
+                      <ul className="wakeup-action-list">
+                        {runView.actions.map((a, index) => (
+                          <li key={`${a.code}-${a.action}-${index}`}>
+                            <strong>{trWakeupAction(a.action)}</strong>{" "}
+                            {a.code}
+                            {a.weight !== null
+                              ? ` · 仓位 ${fmtWeight(a.weight)}`
+                              : ""}
+                            {a.limitPrice !== null
+                              ? ` · 限价 ${fmtNum(a.limitPrice)}`
+                              : ""}
+                            {a.side ? ` · ${trSide(a.side)}方向` : ""}
+                            {a.reason ? ` · ${a.reason}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </dd>
+                </div>
+                {runView !== null && runView.cancelled > 0 ? (
+                  <div>
+                    <dt>撤销委托</dt>
+                    <dd>已撤销 {runView.cancelled} 笔</dd>
+                  </div>
+                ) : null}
+                {runView !== null && runView.rejected.length > 0 ? (
+                  <div>
+                    <dt>被拒动作</dt>
+                    <dd className="detail-error">
+                      {runView.rejected.slice(0, 3).join("；")}
+                      {runView.rejected.length > 3
+                        ? `；另有 ${runView.rejected.length - 3} 项`
+                        : ""}
+                    </dd>
+                  </div>
+                ) : null}
                 {review.next_review_at?.trim() ? (
                   <div>
-                    <dt>复盘建议下次时间</dt>
+                    <dt>下次唤醒</dt>
                     <dd>{formatBeijingTime(review.next_review_at)}</dd>
                   </div>
                 ) : null}
                 {review.error?.trim() ? (
                   <div>
-                    <dt>复盘错误</dt>
+                    <dt>唤醒错误</dt>
                     <dd className="detail-error">{review.error}</dd>
                   </div>
                 ) : null}
@@ -807,14 +934,17 @@ function AIWakeupCard({
 
 /** AI 自调度唤醒排表：展示 AI 自己安排的所有唤醒时间与执行结果。 */
 function WakeupScheduleCard({ wakeups }: { wakeups: AIWakeupSchedule[] }) {
+  const active = wakeups.filter(
+    (w) => w.status === "pending" || w.status === "running"
+  );
   return (
     <div className="card ai-wakeup-card">
       <div className="card-heading-row">
         <h2>AI 唤醒排表</h2>
-        <span className="hint">AI 自主安排的下次唤醒时间与最近执行结果</span>
+        <span className="hint">只显示等待执行与执行中的计划；已完成记录不再列出</span>
       </div>
-      {wakeups.length === 0 ? (
-        <p className="hint wakeup-empty">暂无唤醒计划</p>
+      {active.length === 0 ? (
+        <p className="hint wakeup-empty">暂无待执行唤醒</p>
       ) : (
         <div className="table-wrap">
           <table>
@@ -825,38 +955,28 @@ function WakeupScheduleCard({ wakeups }: { wakeups: AIWakeupSchedule[] }) {
                 <th>状态</th>
                 <th>来源</th>
                 <th>计划原因</th>
-                <th>最近执行</th>
                 <th>最近错误</th>
               </tr>
             </thead>
             <tbody>
-              {wakeups.map((w) => {
-                const run = w.latest_run;
-                const status = run?.status ?? w.status;
-                const next = run?.next_review_at ?? null;
-                return (
-                  <tr key={w.id}>
-                    <td>{w.id}</td>
-                    <td>{formatBeijingTime(w.scheduled_at)}</td>
-                    <td>
-                      <span className={`badge ${wakeupBadgeClass(status)}`}>
-                        {trRunStatus(status)}
-                      </span>
-                    </td>
-                    <td>{trWakeupSource(w.source)}</td>
-                    <td className="cell-comment" title={w.reason ?? undefined}>
-                      {w.reason || DASH}
-                    </td>
-                    <td>
-                      {run ? formatBeijingTime(run.run_at) : DASH}
-                      {next ? `（建议下次 ${formatBeijingTime(next)}）` : ""}
-                    </td>
-                    <td className="cell-comment" title={run?.error ?? w.last_error ?? undefined}>
-                      {run?.error || w.last_error || DASH}
-                    </td>
-                  </tr>
-                );
-              })}
+              {active.map((w) => (
+                <tr key={w.id}>
+                  <td>{w.id}</td>
+                  <td>{formatBeijingTime(w.scheduled_at)}</td>
+                  <td>
+                    <span className={`badge ${wakeupBadgeClass(w.status)}`}>
+                      {trRunStatus(w.status)}
+                    </span>
+                  </td>
+                  <td>{trWakeupSource(w.source)}</td>
+                  <td className="cell-comment" title={w.reason ?? undefined}>
+                    {w.reason || DASH}
+                  </td>
+                  <td className="cell-comment" title={w.last_error ?? undefined}>
+                    {w.last_error || DASH}
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>

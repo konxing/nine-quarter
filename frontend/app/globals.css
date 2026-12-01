@@ -750,6 +750,19 @@ th.num {
   white-space: pre-wrap;
 }
 
+.wakeup-action-list {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding-left: 18px;
+}
+
+.wakeup-action-list li {
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .detail-error {
   color: #b42318;
 }

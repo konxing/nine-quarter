@@ -117,7 +117,13 @@ class TestAPI:
                 VALUES (1,'2026-11-30T14:00:00+08:00','pending','daily_review','AI 自排 14:00 复盘','','now','');
             INSERT INTO ai_wakeups(id,scheduled_at,status,source,reason,last_error,
                 created_at,completed_at)
-                VALUES (2,'2026-11-30T13:00:00+08:00','completed','wakeup','50 分钟后复盘','','now','2026-11-30T13:05:00+08:00');
+                VALUES (2,'2026-11-30T13:00:00+08:00','running','wakeup','50 分钟后复盘','','now','');
+            INSERT INTO ai_wakeups(id,scheduled_at,status,source,reason,last_error,
+                created_at,completed_at)
+                VALUES (3,'2026-11-30T12:00:00+08:00','completed','wakeup','已完成的历史','','now','2026-11-30T12:05:00+08:00');
+            INSERT INTO ai_wakeups(id,scheduled_at,status,source,reason,last_error,
+                created_at,completed_at)
+                VALUES (4,'2026-11-30T11:00:00+08:00','failed','wakeup','失败的历史','err','now','2026-11-30T11:05:00+08:00');
             INSERT INTO ai_review_runs(id,wakeup_id,run_at,trigger,input_json,input_sha256,
                 raw_output,output_sha256,status,error,next_review_at,created_at)
                 VALUES (1,2,'2026-11-30T13:05:00+08:00','wakeup','{}','h1','{}','h2',
@@ -127,12 +133,11 @@ class TestAPI:
         conn.close()
 
         data = client.get("/api/wakeups").json()
-        assert len(data["wakeups"]) == 2
-        assert data["wakeups"][0]["id"] == 2  # 按 id 倒序
-        assert data["wakeups"][0]["status"] == "completed"
+        assert [w["id"] for w in data["wakeups"]] == [2, 1]
+        assert data["wakeups"][0]["status"] == "running"
         assert data["wakeups"][0]["latest_run"]["status"] == "ok"
         assert data["wakeups"][0]["latest_run"]["next_review_at"] == "2026-11-30T14:00:00+08:00"
-        assert data["wakeups"][1]["id"] == 1
+        assert data["wakeups"][1]["status"] == "pending"
         assert data["wakeups"][1]["latest_run"] is None
 
     def test_wakeups_empty_list(self, client):

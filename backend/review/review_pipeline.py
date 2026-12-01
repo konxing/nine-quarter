@@ -13,7 +13,8 @@ from ..ai_analysis.prompts import REVIEW_PROMPT_VERSION, REVIEW_SYSTEM
 from ..ai_analysis.wakeup import (
     beijing_now,
     parse_next_reviews,
-    schedule_wakeup,
+    pending_wakeups,
+    schedule_wakeups,
 )
 from ..db import transaction
 from ..migrations import SCHEMA_VERSION
@@ -144,8 +145,7 @@ def _normalize_review(raw: dict) -> dict:
         "position_advice": advice,
         "next_review": (raw.get("next_review")
                         if isinstance(raw.get("next_review"), dict) else None),
-        "next_reviews": ([item for item in raw.get("next_reviews", [])
-                          if isinstance(item, dict)]
+        "next_reviews": (raw.get("next_reviews")
                          if isinstance(raw.get("next_reviews"), list) else None),
     }
 
@@ -215,12 +215,14 @@ def _render_md(quant: dict, report: dict, ai_status: str) -> str:
 
 def run_review(conn, client, review_date: str, target_date: str,
                reports_dir: Path, index_code: str = "sh.000300",
-               now=None) -> dict:
+               now=None, wakeup_max_pending: int = 5) -> dict:
     reports_dir = Path(reports_dir)
     reports_dir.mkdir(parents=True, exist_ok=True)
     update_outcomes(conn, review_date, index_code)
     update_position_outcomes(conn, review_date, index_code)
     quant = build_quant_summary(conn, target_date, review_date, index_code)
+    quant["scheduled_wakeups"] = pending_wakeups(conn)
+    quant["max_pending_wakeups"] = wakeup_max_pending
 
     prev = conn.execute("SELECT ai_status FROM reviews WHERE review_date=?",
                         (review_date,)).fetchone()
@@ -306,30 +308,23 @@ def run_review(conn, client, review_date: str, target_date: str,
 
         # 仅当 AI 真实配置且复盘输出通过校验、首次成功时才创建下次唤醒。
         if ai_status == "ok" and not already_ok and ai_configured:
+            has_existing = bool(quant["scheduled_wakeups"])
             scheduled_times, wakeup_fallback, wakeup_rejected = parse_next_reviews(
-                report, now if now is not None else beijing_now())
-            for index, scheduled in enumerate(scheduled_times, 1):
-                reason = (
-                    "复盘未给出有效下次时间，60 分钟兜底" if wakeup_fallback
-                    else f"AI 复盘成功，安排下次唤醒 {index}/"
-                         f"{len(scheduled_times)}")
-                wake_id = schedule_wakeup(conn, scheduled, "daily_review",
-                                          reason, commit=False)
-                actual = conn.execute(
-                    "SELECT scheduled_at FROM ai_wakeups WHERE id=?",
-                    (wake_id,)).fetchone()["scheduled_at"]
-                if actual in next_wakeups_at:
-                    conn.execute("DELETE FROM ai_wakeups WHERE id=?", (wake_id,))
-                    wakeup_rejected.append(
-                        f"next_reviews 第 {index} 项：顺延后与已安排时间重复")
-                    continue
-                next_wakeup_ids.append(wake_id)
-                next_wakeups_at.append(actual)
+                report, now if now is not None else beijing_now(),
+                fallback_allowed=not has_existing)
+            next_wakeup_ids, next_wakeups_at, schedule_rejected = schedule_wakeups(
+                conn, scheduled_times, "daily_review",
+                "AI 复盘成功，安排下次唤醒",
+                max_pending=wakeup_max_pending, fallback=wakeup_fallback)
+            wakeup_rejected.extend(schedule_rejected)
             next_wakeup_at = next_wakeups_at[0] if next_wakeups_at else None
+            wakeup_fallback = wakeup_fallback and bool(next_wakeup_ids)
             if wakeup_fallback:
                 wakeup_reason = "复盘未给出有效下次时间，60 分钟兜底"
-            else:
+            elif next_wakeups_at:
                 wakeup_reason = f"AI 复盘成功，安排 {len(next_wakeups_at)} 个下次唤醒"
+            else:
+                wakeup_reason = "；".join(wakeup_rejected)
 
     try:
         (reports_dir / f"{review_date}.md").write_text(report_md, encoding="utf-8")
