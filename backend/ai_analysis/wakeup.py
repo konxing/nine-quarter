@@ -29,7 +29,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from ..config import Settings
-from ..data_sources.akshare_source import fetch_realtime
+from ..data_sources.akshare_source import fetch_realtime, fetch_realtime_bulk
 from ..data_sources.calendar import is_trading_day, next_trading_day
 from ..db import transaction
 from ..migrations import SCHEMA_VERSION
@@ -443,6 +443,7 @@ def _normalize_actions_detailed(
         normalized = {
             "code": code, "action": action, "weight": weight,
             "reason": str(item.get("reason", "")), "limit_price": limit_price,
+            "held": code in held,
         }
         if side is not None:
             normalized["side"] = side
@@ -603,15 +604,27 @@ def _pending_orders_map(conn) -> dict[tuple[str, str], dict]:
 
 def _capture_quotes(codes: list[str]) -> dict[str, dict]:
     quotes: dict[str, dict] = {}
+    missing: list[str] = []
     for code in codes:
         raw = fetch_realtime(code)
         captured_at = _iso(_now()) if raw else None
         normalized = _normalize_quote(raw)
         if normalized is None:
             quotes[code] = {"available": False}
+            missing.append(code)
         else:
             quotes[code] = dict(normalized, captured_at=captured_at,
                                 source="akshare_realtime")
+    if not missing:
+        return quotes
+    # 单只盘口接口集体失败时，用一次全市场快照兜底；仍拿不到就保持不可用。
+    bulk = fetch_realtime_bulk(missing)
+    for code in missing:
+        normalized = _normalize_quote(bulk.get(code))
+        if normalized is None:
+            continue
+        quotes[code] = dict(normalized, captured_at=_iso(_now()),
+                            source="akshare_bulk_snapshot")
     return quotes
 
 
@@ -668,6 +681,8 @@ def _build_input(conn, cfg: Settings, wakeup_id: int, client,
             "total_assets_estimate": round(_estimate_equity(conn, price_map), 2),
             "initial_capital": get_account(conn)["initial_capital"],
             "realized_pnl": round(get_account(conn)["realized_pnl"], 2),
+            "position_count": len(positions),
+            "is_fully_cash": not positions,
         },
         "positions": positions,
         "recent_trades": _recent_trades(conn),
@@ -867,6 +882,9 @@ def _record_projection(conn, wakeup_id: int, today: str, actions: list[dict],
                        name_map: dict[str, str], price_map: dict[str, float]) -> None:
     for action in actions:
         if action["action"] not in ("hold", "reduce", "sell"):
+            continue
+        # 候选股的 hold 只是“继续观察”，不代表持仓；只有真实持仓才写决策。
+        if action["action"] == "hold" and not action.get("held"):
             continue
         code = action["code"]
         conn.execute(
@@ -1117,6 +1135,10 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                 next_rejected.extend(schedule_rejected)
                 next_iso = next_isos[0] if next_isos else ""
                 fallback = fallback and bool(next_ids)
+                quotes = payload.get("quotes") or {}
+                quotes_available = sum(
+                    1 for q in quotes.values()
+                    if isinstance(q, dict) and q.get("available") is not False)
                 audit = {
                     "wakeup_id": wakeup_id,
                     "decision_at": decision_iso,
@@ -1128,6 +1150,13 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                     "research": research_trace,
                     "rejected_actions": list(rejected),
                     "cancelled_order_ids": list(cancelled_ids),
+                    "held_codes": sorted(held_map),
+                    "is_fully_cash": not positions,
+                    "quotes_total": len(quotes),
+                    "quotes_available": quotes_available,
+                    "quotes_missing": sorted(
+                        code for code, q in quotes.items()
+                        if not isinstance(q, dict) or q.get("available") is False),
                     "data_priority": data_priority_codes,
                     "data_priority_rejected": data_priority_rejected,
                     "prompt_version": WAKEUP_PROMPT_VERSION,

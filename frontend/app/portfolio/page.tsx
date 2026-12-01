@@ -124,6 +124,7 @@ export default function PortfolioPage() {
               <AIWakeupCard
                 wakeup={data.account.next_ai_wakeup}
                 review={data.account.latest_ai_review}
+                heldCodes={data.account.positions.map((p) => p.code)}
               />
 
               <WakeupScheduleCard wakeups={data.wakeups} />
@@ -714,6 +715,10 @@ interface WakeupRunView {
   actions: WakeupActionView[];
   cancelled: number;
   rejected: string[];
+  heldCodes: string[];
+  heldCodesKnown: boolean;
+  quotesAvailable: number | null;
+  quotesTotal: number | null;
 }
 
 function _record(value: unknown): Record<string, unknown> | null {
@@ -763,10 +768,32 @@ function parseWakeupRun(review: AIReviewRun | null): WakeupRunView | null {
     ? audit.rejected_actions
     : []
   ).map((item) => String(item));
-  return { actions, cancelled, rejected };
+  const rawHeldCodes = audit.held_codes;
+  const heldCodesKnown = Array.isArray(rawHeldCodes);
+  const heldCodes = (Array.isArray(rawHeldCodes) ? rawHeldCodes : [])
+    .filter((item): item is string => typeof item === "string");
+  const quotesAvailable =
+    typeof audit.quotes_available === "number" &&
+    Number.isFinite(audit.quotes_available)
+      ? audit.quotes_available
+      : null;
+  const quotesTotal =
+    typeof audit.quotes_total === "number" &&
+    Number.isFinite(audit.quotes_total)
+      ? audit.quotes_total
+      : null;
+  return {
+    actions,
+    cancelled,
+    rejected,
+    heldCodes,
+    heldCodesKnown,
+    quotesAvailable,
+    quotesTotal,
+  };
 }
 
-function trWakeupAction(action: string): string {
+function trWakeupAction(action: string, held?: boolean): string {
   switch (action) {
     case "buy":
       return "买入";
@@ -775,7 +802,9 @@ function trWakeupAction(action: string): string {
     case "reduce":
       return "减仓";
     case "hold":
-      return "持有";
+      if (held === true) return "继续持有";
+      if (held === false) return "继续观察";
+      return "持有/观察";
     case "cancel":
       return "撤单";
     default:
@@ -786,11 +815,16 @@ function trWakeupAction(action: string): string {
 function AIWakeupCard({
   wakeup,
   review,
+  heldCodes,
 }: {
   wakeup: AIWakeup | null;
   review: AIReviewRun | null;
+  heldCodes: string[];
 }) {
   const runView = parseWakeupRun(review);
+  const runHeld = new Set(
+    runView && runView.heldCodesKnown ? runView.heldCodes : heldCodes
+  );
   return (
     <div className="card ai-wakeup-card">
       <div className="card-heading-row">
@@ -868,7 +902,9 @@ function AIWakeupCard({
                       <ul className="wakeup-action-list">
                         {runView.actions.map((a, index) => (
                           <li key={`${a.code}-${a.action}-${index}`}>
-                            <strong>{trWakeupAction(a.action)}</strong>{" "}
+                            <strong>
+                              {trWakeupAction(a.action, runHeld.has(a.code))}
+                            </strong>{" "}
                             {a.code}
                             {a.weight !== null
                               ? ` · 仓位 ${fmtWeight(a.weight)}`
@@ -884,6 +920,24 @@ function AIWakeupCard({
                     )}
                   </dd>
                 </div>
+                {runView !== null &&
+                runView.quotesTotal !== null &&
+                runView.quotesTotal > 0 &&
+                runView.quotesAvailable !== null ? (
+                  <div>
+                    <dt>实时行情</dt>
+                    <dd
+                      className={
+                        runView.quotesAvailable === 0 ? "detail-error" : ""
+                      }
+                    >
+                      {runView.quotesAvailable}/{runView.quotesTotal} 可用
+                      {runView.quotesAvailable === 0
+                        ? " · AI 不会在无行情时盲挂限价单"
+                        : ""}
+                    </dd>
+                  </div>
+                ) : null}
                 {runView !== null && runView.cancelled > 0 ? (
                   <div>
                     <dt>撤销委托</dt>
@@ -903,8 +957,11 @@ function AIWakeupCard({
                 ) : null}
                 {review.next_review_at?.trim() ? (
                   <div>
-                    <dt>下次唤醒</dt>
-                    <dd>{formatBeijingTime(review.next_review_at)}</dd>
+                    <dt>本次新增唤醒</dt>
+                    <dd>
+                      {formatBeijingTime(review.next_review_at)}
+                      <span className="hint">（实际待执行以排表为准）</span>
+                    </dd>
                   </div>
                 ) : null}
                 {review.error?.trim() ? (

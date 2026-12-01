@@ -144,6 +144,12 @@ def run_result(conn, wakeup_id, cfg, client, monkeypatch, clock=None,
     return wakeup_mod.run_wakeup(conn, cfg, wakeup_id, client)
 
 
+@pytest.fixture(autouse=True)
+def _no_bulk_network(monkeypatch):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    monkeypatch.setattr(wakeup_mod, "fetch_realtime_bulk", lambda codes: {})
+
+
 @pytest.fixture
 def cfg(tmp_path):
     c = Settings()
@@ -327,8 +333,10 @@ def test_actions_hold_records_but_buy_must_be_candidate():
             {"code": "sh.600001", "action": "buy", "weight": 0.1, "limit_price": 9999.0},
         ]},
         {"sh.600001"}, {"sh.600000"})
-    assert [(a["code"], a["action"]) for a in actions] == [
-        ("sh.600000", "hold"), ("sh.600001", "hold"), ("sh.600001", "buy")]
+    assert [(a["code"], a["action"], a["held"]) for a in actions] == [
+        ("sh.600000", "hold", True),
+        ("sh.600001", "hold", False),
+        ("sh.600001", "buy", False)]
 
 
 def test_actions_reject_malformed_forms():
@@ -601,6 +609,58 @@ def test_hold_only_writes_position_projection_and_no_orders(
     assert decision["code"] == "sh.600000"
     assert decision["action"] == "hold"
     assert decision["reason"] == "趋势未坏"
+
+
+def test_candidate_hold_is_observation_not_position(conn, cfg, monkeypatch):
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "hold", "reason": "继续观察"}
+    ], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({}))
+
+    assert result["status"] == "ok"
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) n FROM position_decisions").fetchone()["n"] == 0
+    raw = json.loads(conn.execute(
+        "SELECT raw_output FROM ai_review_runs").fetchone()[0])
+    audit = raw["audit"]
+    assert audit["held_codes"] == []
+    assert audit["is_fully_cash"] is True
+    assert audit["quotes_total"] == 1
+    assert audit["quotes_available"] == 0
+    assert audit["quotes_missing"] == ["sh.600000"]
+    payload = json.loads(conn.execute(
+        "SELECT input_json FROM ai_review_runs").fetchone()[0])
+    assert payload["account"]["position_count"] == 0
+    assert payload["account"]["is_fully_cash"] is True
+
+
+def test_missing_single_quotes_fall_back_to_bulk_snapshot(conn, cfg, monkeypatch):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "hold", "reason": "继续观察"}
+    ], "next_review": _next_review(50)})
+    monkeypatch.setattr(wakeup_mod, "fetch_realtime_bulk",
+                        lambda codes: {"sh.600000": quote()})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=QuoteFeed({}))
+
+    assert result["status"] == "ok"
+    payload = json.loads(conn.execute(
+        "SELECT input_json FROM ai_review_runs").fetchone()[0])
+    entry = payload["quotes"]["sh.600000"]
+    assert entry.get("available") is not False
+    assert entry["latest"] == 10.2
+    assert entry["source"] == "akshare_bulk_snapshot"
+    audit = json.loads(conn.execute(
+        "SELECT raw_output FROM ai_review_runs").fetchone()[0])["audit"]
+    assert audit["quotes_available"] == 1
+    assert audit["quotes_missing"] == []
 
 
 def test_sell_held_uses_plan_sell_and_fills_same_day(conn, cfg, monkeypatch):

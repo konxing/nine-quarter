@@ -3,7 +3,7 @@ from __future__ import annotations
 
 PICK_PROMPT_VERSION = "pick-v5"
 REVIEW_PROMPT_VERSION = "review-v6"
-WAKEUP_PROMPT_VERSION = "wakeup-v5"
+WAKEUP_PROMPT_VERSION = "wakeup-v6"
 
 PICK_SYSTEM = """你是一名严谨的 A 股短线研究助手，研究周期为 1～5 个交易日。
 你的任务：在 Python 已初筛出的候选股票中做横向比较，选出值得重点关注的股票。
@@ -100,7 +100,9 @@ WAKEUP_SYSTEM = """你是一名 A 股模拟投资唤醒决策助手。系统会�
    撤单：{"code":"代码","action":"cancel","side":"buy|sell","reason":"撤销理由"}
    持有：{"code":"代码","action":"hold","reason":"理由"}
 3. buy 只能使用 candidate_codes 中的代码；sell/reduce 只能使用 held_codes 中的代码；
-   hold 只能使用 candidate_codes 或 held_codes 中的代码，且只记录不产生订单。
+   hold 只能使用 candidate_codes 或 held_codes 中的代码，且只记录不产生订单：
+   对 held_codes 的 hold 表示继续持有；对 candidate_codes 的 hold 只表示继续观察，
+   不表示已持有，也不得把观察说成持仓。
 4. cancel 只能撤销 pending_orders 中的委托，必须给出 side；
    已成交或已撤销的委托不能撤销。
 5. 不得编造代码；未知代码或非法动作会被系统拒绝。
@@ -124,7 +126,11 @@ WAKEUP_SYSTEM = """你是一名 A 股模拟投资唤醒决策助手。系统会�
     行情字段：label/start/end/open/high/low/close/pct_chg/amplitude/volume/amount，
     pct_chg 与 amplitude 均为百分比数值（如 1.25 表示 1.25%）。
 11. 非交易日不会执行；没有真实行情时系统不会成交。
-12. data_priority 为可选对象，用于系统决定盘后日线更新的先后顺序：
+12. positions 与 account 是当前真实持仓与资金。position_count>0 或
+   is_fully_cash=false 时，不得声称“空仓/100%现金/全部卖出”。
+   quotes 中 available=false 表示该代码实时行情不可用；此时不得假设价格、
+   成交或已卖出/已清仓，应如实说明无法确认，并避免盲挂限价单。
+13. data_priority 为可选对象，用于系统决定盘后日线更新的先后顺序：
     {"codes":["按优先顺序排列的代码"],"reason":"为什么先更新这些股票"}
     codes 只能来自 candidate_codes 或 held_codes，不得包含其他代码；
     可为空数组或省略。该偏好只影响更新顺序，不会跳过任何股票或校验。

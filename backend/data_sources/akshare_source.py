@@ -206,6 +206,37 @@ def fetch_stock_info(code: str) -> dict | None:
         return None
 
 
+def quotes_from_market_snapshot(df, codes) -> dict[str, dict]:
+    """全市场快照 -> 指定代码的实时盘口；缺字段保留 None，由调用方校验。"""
+    wanted = set(codes)
+    out: dict[str, dict] = {}
+    for _, r in df.iterrows():
+        code = normalize_stock_code(r.get("代码"))
+        if not code or code not in wanted:
+            continue
+        out[code] = {
+            "latest": _f(r.get("最新价")), "open": _f(r.get("今开")),
+            "preclose": _f(r.get("昨收")), "high": _f(r.get("最高")),
+            "low": _f(r.get("最低")),
+            "upper_limit": _f(r.get("涨停")), "lower_limit": _f(r.get("跌停")),
+        }
+    return out
+
+
+def fetch_realtime_bulk(codes) -> dict[str, dict]:
+    """一次全市场快照兜底：单只盘口接口集体失败时使用。"""
+    import akshare as ak
+    wanted = {c for c in codes if c}
+    if not wanted:
+        return {}
+    try:
+        df = ak.stock_zh_a_spot_em()
+        return quotes_from_market_snapshot(df, wanted)
+    except Exception as e:
+        log.warning("批量实时行情获取失败: %s", e)
+        return {}
+
+
 def fetch_market_snapshot() -> list[dict]:
     """一次批量拉取全市场总市值/流通市值快照（东方财富）。失败抛 DataSourceError。"""
     import akshare as ak

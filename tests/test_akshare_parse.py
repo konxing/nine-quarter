@@ -2,7 +2,9 @@
 import pandas as pd
 
 from backend.data_sources.akshare_source import (
+    fetch_realtime_bulk,
     info_from_individual,
+    quotes_from_market_snapshot,
     realtime_from_bid_ask,
     rows_from_announcements,
     rows_from_global,
@@ -106,6 +108,26 @@ class TestRealtime:
         assert rt["latest"] is None
         assert rt["open"] is None
         assert rt["preclose"] == 10.1
+
+
+class TestBulkQuotes:
+    def test_maps_requested_codes_only(self):
+        df = pd.DataFrame([
+            {"代码": "600000", "最新价": "10.5", "今开": "10.0", "昨收": "10.1",
+             "最高": "10.6", "最低": "9.9"},
+            {"代码": "000001", "最新价": "12.0", "今开": "11.8", "昨收": "11.9",
+             "最高": "12.1", "最低": "11.7"},
+        ])
+        out = quotes_from_market_snapshot(df, ["sh.600000"])
+        assert list(out) == ["sh.600000"]
+        assert out["sh.600000"]["latest"] == 10.5
+        assert out["sh.600000"]["preclose"] == 10.1
+
+    def test_network_failure_returns_empty(self, monkeypatch):
+        import akshare as ak
+        monkeypatch.setattr(ak, "stock_zh_a_spot_em",
+                            lambda: (_ for _ in ()).throw(RuntimeError("断网")))
+        assert fetch_realtime_bulk(["sh.600000"]) == {}
 
 
 class TestIndividualInfo:
