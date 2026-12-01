@@ -72,7 +72,7 @@ class TestSelfcheckWithoutConsole:
         assert "python_ok" in payload
         assert "node_ok" in payload
         assert "winget_ok" in payload
-        assert payload["schema_version"] == 6
+        assert payload["schema_version"] == 7
         assert payload["data_ready"] is False
         assert payload["data_detail"] == "股票池或日线数据为空"
         assert payload["frontend_build"] is False

@@ -111,3 +111,12 @@ class TestMarkToMarket:
         mark_to_market(conn, "2026-11-09", {})
         n = conn.execute("SELECT COUNT(*) n FROM account_daily").fetchone()["n"]
         assert n == 1
+
+    def test_same_day_intraday_peak_counts_toward_drawdown(self, conn):
+        record_buy(conn, "sh.600000", "2026-11-06", 1000, 10.0,
+                   trade_costs(10000, "buy"))
+        morning = mark_to_market(conn, "2026-11-09", {"sh.600000": 12.0})
+        close = mark_to_market(conn, "2026-11-09", {"sh.600000": 8.0})
+        assert close["peak_assets"] == morning["total_assets"]
+        expected = (morning["total_assets"] - close["total_assets"]) / morning["total_assets"]
+        assert close["max_drawdown"] == pytest.approx(expected, abs=1e-6)

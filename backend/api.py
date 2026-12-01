@@ -21,6 +21,7 @@ from .config import settings
 from .db import connect
 from .migrations import SCHEMA_VERSION
 from .runtime.jobs import active_job
+from .simulation.quotes import position_price
 from .version import APP_VERSION
 
 router = APIRouter(prefix="/api")
@@ -182,12 +183,9 @@ def account():
         total_assets = snaps[0]["total_assets"] if snaps else acc["cash"]
         for lot in lots:
             code = lot["code"]
-            px = conn.execute(
-                "SELECT close,date FROM daily_bars WHERE code=? AND close IS NOT NULL "
-                "ORDER BY date DESC LIMIT 1", (code,)).fetchone()
+            price, price_source, price_time, price_date = position_price(conn, code)
             name = conn.execute("SELECT name,industry FROM stocks WHERE code=?",
                                 (code,)).fetchone()
-            price = px["close"] if px else None
             cost = lot["cost"]
             mv = lot["shares"] * (price if price is not None else cost / lot["shares"])
             unrealized_pnl = round(mv - cost, 2)
@@ -206,7 +204,8 @@ def account():
                 "industry": name["industry"] if name else "",
                 "shares": lot["shares"], "avg_cost": round(cost / lot["shares"], 3),
                 "cost_amount": cost,
-                "latest_price": price, "price_date": px["date"] if px else None,
+                "latest_price": price, "price_date": price_date,
+                "price_source": price_source, "price_time": price_time,
                 "market_value": round(mv, 2),
                 "unrealized_pnl": unrealized_pnl,
                 "unrealized_pct": unrealized_pnl / cost if cost else None,

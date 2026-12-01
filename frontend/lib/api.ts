@@ -187,6 +187,10 @@ export interface Position {
   cost_amount: number;
   latest_price: number | null;
   price_date: string | null;
+  /** realtime_snapshot=当日盘中快照；daily_close=官方收盘价 */
+  price_source?: "realtime_snapshot" | "daily_close" | string | null;
+  /** 实时快照抓取时间（ISO） */
+  price_time?: string | null;
   market_value: number;
   unrealized_pnl: number;
   /** 小数比例；成本为零时为 null */

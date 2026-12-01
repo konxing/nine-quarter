@@ -62,6 +62,7 @@ export default function PortfolioPage() {
       <h1 className="page-title">模拟投资</h1>
       <p className="page-desc">
         模拟账户的持仓、订单与成交记录，全部来自后端真实模拟数据（非实盘）。
+        持仓价优先使用当日盘中实时快照，未取得时回退最近收盘，价格列会标注时间。
       </p>
 
       {loading ? <Loading /> : null}
@@ -79,7 +80,7 @@ export default function PortfolioPage() {
                   value={fmtMoney(
                     finiteNumber(latest ? latest.total_assets : data.account.account.cash)
                   )}
-                  note={latest ? `快照日期 ${latest.date}` : "暂无快照，以可用资金计"}
+                  note={latest ? `快照 ${latest.date}（收盘或盘中实时）` : "暂无快照，以可用资金计"}
                 />
                 <Stat
                   label="可用资金"
@@ -146,7 +147,7 @@ export default function PortfolioPage() {
                           <th className="num">股数</th>
                           <th className="num">成本价</th>
                           <th className="num">成本金额</th>
-                          <th className="num">最新价（日期）</th>
+                          <th className="num">最新价（时间）</th>
                           <th className="num">市值</th>
                           <th className="num">浮动盈亏</th>
                           <th className="num">浮动收益率</th>
@@ -171,7 +172,11 @@ export default function PortfolioPage() {
                             </td>
                             <td className="num">
                               {fmtNum(finiteNumber(pos.latest_price))}
-                              {pos.price_date ? `（${pos.price_date}）` : ""}
+                              {pos.price_source === "realtime_snapshot" && pos.price_time
+                                ? `（${pos.price_date ? `${pos.price_date} ` : ""}${pos.price_time.slice(11, 16)} 实时）`
+                                : pos.price_date
+                                  ? `（${pos.price_date} 收盘）`
+                                  : ""}
                             </td>
                             <td className="num">
                               {fmtMoney(finiteNumber(pos.market_value))}

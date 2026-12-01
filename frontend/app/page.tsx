@@ -38,7 +38,8 @@ function PicksView() {
       <h1 className="page-title">每日选股</h1>
       <p className="page-desc">
         AI 结合量化筛选给出的候选与观察列表。潜力等级为定性等级，非上涨概率；
-        所有内容仅供研究参考，不构成投资建议。
+        所有内容仅供研究参考，不构成投资建议。每日选股在当日盘后生成，下一交易日执行；
+        09:35 只处理订单并刷新估值。
         {dateParam ? (
           <>
             {" "}
@@ -57,7 +58,8 @@ function PicksView() {
           <>
             <div className="card">
               <div className="info-row">
-                <strong>日期：{data.date}</strong>
+                <strong>决策日期：{data.date}</strong>
+                <span className="hint">（盘后生成，下一交易日执行）</span>
                 {data.market_env ? (
                   <span>
                     市场环境：

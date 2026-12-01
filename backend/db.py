@@ -10,7 +10,9 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from .migrations import SCHEMA_VERSION, V3_SCHEMA, V4_SCHEMA, V5_SCHEMA, migrate_database
+from .migrations import (
+    SCHEMA_VERSION, V3_SCHEMA, V4_SCHEMA, V5_SCHEMA, V6_SCHEMA, migrate_database,
+)
 
 _SAVEPOINT_SEQ = itertools.count(1)
 _SAVEPOINT_LOCK = threading.Lock()
@@ -275,7 +277,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-""" + V3_SCHEMA + V4_SCHEMA + V5_SCHEMA + f"""
+""" + V3_SCHEMA + V4_SCHEMA + V5_SCHEMA + V6_SCHEMA + f"""
 
 PRAGMA user_version = {SCHEMA_VERSION};
 """

@@ -112,7 +112,7 @@ def mark_to_market(conn: sqlite3.Connection, date: str,
     initial = acc["initial_capital"]
     cum_return = total_assets / initial - 1 if initial else 0.0
     prev = conn.execute(
-        "SELECT peak_assets,max_drawdown FROM account_daily WHERE date<? "
+        "SELECT peak_assets,max_drawdown FROM account_daily WHERE date<=? "
         "ORDER BY date DESC LIMIT 1", (date,)).fetchone()
     prev_peak = prev["peak_assets"] if prev else initial
     prev_mdd = prev["max_drawdown"] if prev else 0.0

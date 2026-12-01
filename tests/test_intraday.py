@@ -106,3 +106,49 @@ class TestIntraday:
         res = pipeline.run_intraday(conn, cfg, today="2026-11-10")
         assert res == {"status": "skipped", "reason": "任务正在运行",
                        "date": "2026-11-10"}
+
+
+class TestMorningValuation:
+    def test_morning_marks_positions_with_realtime_quote_and_snapshot(
+            self, conn, cfg, monkeypatch):
+        conn.execute(
+            "INSERT INTO position_lots(code,buy_date,shares,cost_amount) "
+            "VALUES ('sh.600000','2026-11-06',1000,10000)")
+        conn.commit()
+        monkeypatch.setattr(akshare_source, "fetch_realtime",
+                            lambda code: _rt(latest=10.5))
+        monkeypatch.setattr(pipeline, "refresh_market_info",
+                            lambda *a, **k: {"status": "ok"})
+
+        res = pipeline.run_morning(conn, cfg, today="2026-11-10")
+
+        assert res["status"] == "success"
+        quote = conn.execute(
+            "SELECT * FROM quote_marks WHERE code='sh.600000' AND trade_date='2026-11-10'"
+        ).fetchone()
+        assert quote["price"] == 10.5
+        snap = conn.execute(
+            "SELECT * FROM account_daily WHERE date='2026-11-10'").fetchone()
+        assert snap["market_value"] == 10500
+        assert snap["total_assets"] == 110500
+
+    def test_morning_falls_back_to_close_when_quote_missing(
+            self, conn, cfg, monkeypatch):
+        conn.execute(
+            "INSERT INTO position_lots(code,buy_date,shares,cost_amount) "
+            "VALUES ('sh.600000','2026-11-06',1000,10000)")
+        conn.execute(
+            "INSERT INTO daily_bars(code,date,close) VALUES ('sh.600000','2026-11-09',9.0)")
+        conn.commit()
+        monkeypatch.setattr(akshare_source, "fetch_realtime", lambda code: None)
+        monkeypatch.setattr(pipeline, "refresh_market_info",
+                            lambda *a, **k: {"status": "ok"})
+
+        res = pipeline.run_morning(conn, cfg, today="2026-11-10")
+
+        assert res["status"] == "success"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM quote_marks").fetchone()[0] == 0
+        snap = conn.execute(
+            "SELECT * FROM account_daily WHERE date='2026-11-10'").fetchone()
+        assert snap["market_value"] == 9000

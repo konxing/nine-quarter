@@ -266,6 +266,46 @@ def test_account_position_return_is_null_for_zero_or_missing_cost(client, missin
     assert position["unrealized_pct"] is None
 
 
+def test_account_position_prefers_newer_intraday_quote(client):
+    seed_current_price(client, price=11.0, date="2026-11-29")
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO quote_marks(code,trade_date,price,captured_at,source) "
+            "VALUES ('sh.600000','2026-11-30',12.0,'2026-11-30T09:35:00+08:00',"
+            "'akshare_realtime')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    position = client.get("/api/account").json()["positions"][0]
+
+    assert position["latest_price"] == 12.0
+    assert position["price_date"] == "2026-11-30"
+    assert position["price_source"] == "realtime_snapshot"
+    assert position["price_time"] == "2026-11-30T09:35:00+08:00"
+    assert position["market_value"] == 12000
+
+
+def test_account_position_uses_official_close_when_quote_is_same_day(client):
+    seed_current_price(client, price=11.0, date="2026-11-29")
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO quote_marks(code,trade_date,price,captured_at,source) "
+            "VALUES ('sh.600000','2026-11-29',12.0,'2026-11-29T09:35:00+08:00',"
+            "'akshare_realtime')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    position = client.get("/api/account").json()["positions"][0]
+
+    assert position["latest_price"] == 11.0
+    assert position["price_source"] == "daily_close"
+    assert position["price_time"] is None
+
+
 def test_account_next_wake_is_earliest_pending_strictly_future_valid_time(client, frozen_now):
     seed_wakeup(client, order_id=1, scheduled_at="2026-11-29T11:00:00+00:00")
     seed_wakeup(client, order_id=2, scheduled_at="2026-11-29T12:00:00+00:00")

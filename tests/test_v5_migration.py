@@ -136,11 +136,11 @@ def schema_objects(conn):
 
 
 def assert_v5_schema(conn):
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
     assert "decision_at" in columns(conn, "orders")
     assert "limit_price" in columns(conn, "orders")
     assert "trade_at" in columns(conn, "trades")
-    assert {"ai_wakeups", "ai_review_runs"} <= tables(conn)
+    assert {"ai_wakeups", "ai_review_runs", "quote_marks"} <= tables(conn)
     assert columns(conn, "ai_wakeups") == {
         "id", "scheduled_at", "status", "source", "reason", "last_error",
         "created_at", "completed_at",
@@ -187,6 +187,7 @@ def test_v4_database_upgrades_to_v5_with_one_preserving_backup(tmp_path):
         assert "trade_at" not in columns(backup, "trades")
         assert "ai_wakeups" not in tables(backup)
         assert "ai_review_runs" not in tables(backup)
+        assert "quote_marks" not in tables(backup)
         assert backup.execute("SELECT id,created_at FROM orders").fetchall() == [
             (7, "old-order")]
         assert backup.execute("SELECT id,created_at FROM trades").fetchall() == [
@@ -227,6 +228,7 @@ def test_failed_v5_migration_rolls_back_and_preserves_backup(tmp_path, monkeypat
         assert "trade_at" not in columns(conn, "trades")
         assert "ai_wakeups" not in tables(conn)
         assert "ai_review_runs" not in tables(conn)
+        assert "quote_marks" not in tables(conn)
         assert conn.execute("SELECT id,created_at FROM orders").fetchall() == [
             (7, "old-order")]
         assert conn.execute("SELECT id,created_at FROM trades").fetchall() == [

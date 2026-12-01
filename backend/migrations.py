@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # Keep these statements free of semicolons so each can run inside the explicit
 # migration transaction as well as in the fresh-install SCHEMA script.
@@ -107,10 +107,26 @@ V5_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_trades_trade_at ON trades(trade_at)",
 )
 
-MIGRATION_DDL = V3_DDL + V4_DDL + V5_DDL
+V6_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS quote_marks (
+        code TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        price REAL NOT NULL,
+        captured_at TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (code, trade_date)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_quote_marks_trade_date "
+    "ON quote_marks(trade_date)",
+)
+
+MIGRATION_DDL = V3_DDL + V4_DDL + V5_DDL + V6_DDL
 V3_SCHEMA = ";\n\n".join(V3_DDL) + ";"
 V4_SCHEMA = ";\n\n".join(V4_DDL) + ";"
 V5_SCHEMA = ";\n\n".join(V5_DDL) + ";"
+V6_SCHEMA = ";\n\n".join(V6_DDL) + ";"
 
 
 def _ensure_column(conn, table, column, ddl):

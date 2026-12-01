@@ -54,6 +54,7 @@ from .simulation.account import ensure_account, get_account, get_positions, mark
 from .simulation.broker import create_order, process_pending_orders
 from .simulation.planning import plan_buy
 from .simulation.polling import is_trading_session, next_poll_interval
+from .simulation.quotes import position_price, save_quotes
 
 log = logging.getLogger("nine-quarter.pipeline")
 
@@ -420,6 +421,8 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
         bars: dict[str, dict] = {}
         prices: dict[str, float] = {}
         missing: list[str] = []
+        quote_rows: list[tuple[str, str, float, str]] = []
+        quote_at = (now or dt.datetime.now(ZoneInfo("Asia/Shanghai"))).isoformat()
         for code in codes:
             rt = fetch_realtime(code)
             latest = rt.get("latest") if rt else None
@@ -436,7 +439,7 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
                 "trade_status": 1, "is_st": 0,
             }
             prices[code] = latest
-        quote_at = (now or dt.datetime.now(ZoneInfo("Asia/Shanghai"))).isoformat()
+            quote_rows.append((code, today, latest, quote_at))
         for bar in bars.values():
             bar["trade_at"] = quote_at
         cash = get_account(conn)["cash"]
@@ -449,6 +452,13 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
             max_position_weight=cfg.max_position_weight,
             chinext_min_assets=cfg.chinext_min_assets,
             account_total_assets=account_assets)
+        if quote_rows:
+            save_quotes(conn, quote_rows)
+        for code in get_positions(conn):
+            if code not in prices:
+                price, _, _, _ = position_price(conn, code)
+                if price is not None:
+                    prices[code] = price
         fills = [e for e in events if e.get("action") == "filled"]
         snap = mark_to_market(conn, today, prices)
         log.info("盘中快照执行 %s：成交%d 笔/尝试%d 笔，快照%d 只，缺失%d 只",
@@ -504,6 +514,8 @@ def run_order_poll(conn: sqlite3.Connection, cfg: Settings,
     bars: dict[str, dict] = {}
     prices: dict[str, float] = {}
     missing: list[str] = []
+    quote_rows: list[tuple[str, str, float, str]] = []
+    quote_at = now.isoformat()
     for code in codes:
         rt = fetch_realtime(code)
         latest = rt.get("latest") if rt else None
@@ -519,8 +531,8 @@ def run_order_poll(conn: sqlite3.Connection, cfg: Settings,
             "preclose": float(preclose), "volume": 1, "trade_status": 1, "is_st": 0,
         }
         prices[code] = latest
+        quote_rows.append((code, today, latest, quote_at))
 
-    quote_at = now.isoformat()
     for bar in bars.values():
         bar["trade_at"] = quote_at
     cash = get_account(conn)["cash"]
@@ -541,6 +553,18 @@ def run_order_poll(conn: sqlite3.Connection, cfg: Settings,
         cfg.order_poll_min_seconds, cfg.order_poll_max_seconds,
         cfg.order_poll_full_scale_pct)
     fills = [event for event in events if event.get("action") == "filled"]
+    if quote_rows:
+        save_quotes(conn, quote_rows)
+    if fills:
+        # 盘中成交会改变现金/持仓，立即按“实时优先、缺价回退收盘”刷新当日快照。
+        prices_now: dict[str, float] = {}
+        for code in get_positions(conn):
+            price = prices.get(code)
+            if price is None:
+                price, _, _, _ = position_price(conn, code)
+            if price is not None:
+                prices_now[code] = price
+        mark_to_market(conn, today, prices_now)
     return {
         "status": "success", "date": today, "fills": len(fills),
         "attempts": len(events), "quotes": len(bars), "missing_quotes": missing,
@@ -572,24 +596,60 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
         pending = conn.execute(
             "SELECT DISTINCT code FROM orders WHERE status='pending' AND decision_date<?",
             (today,)).fetchall()
+        quote_at = dt.datetime.now(ZoneInfo(cfg.timezone)).isoformat()
         bars: dict[str, dict] = {}
+        quotes: dict[str, float] = {}
+        quote_rows: list[tuple[str, str, float, str]] = []
         for r in pending:
             rt = fetch_realtime(r["code"])
             if not rt or rt.get("latest") is None or rt.get("preclose") is None:
                 continue
-            latest = rt["latest"]
+            latest = float(rt["latest"])
             bars[r["code"]] = {
                 "open": latest, "high": rt.get("high") or latest,
                 "low": rt.get("low") or latest, "close": latest,
                 "preclose": rt["preclose"], "volume": 1, "trade_status": 1, "is_st": 0,
             }
+            quotes[r["code"]] = latest
+            quote_rows.append((r["code"], today, latest, quote_at))
+        # 持仓也要在开盘后刷新估值，页面不能一直停在昨日收盘。
+        held_codes = set(get_positions(conn))
+        for code in sorted(held_codes - set(quotes)):
+            rt = fetch_realtime(code)
+            if not rt or rt.get("latest") is None:
+                continue
+            latest = float(rt["latest"])
+            quotes[code] = latest
+            quote_rows.append((code, today, latest, quote_at))
         ensure_job_owner(conn, "morning", today, owner)
+        cash_now = get_account(conn)["cash"]
+        equity_now = cash_now
+        for code, pos in get_positions(conn).items():
+            price = quotes.get(code)
+            if price is None:
+                price, _, _, _ = position_price(conn, code)
+            if price is None:
+                price = pos["avg_cost"]
+            equity_now += pos["shares"] * price
         events = process_pending_orders(
             conn, today, bars, cfg.order_expire_days, _cost_kwargs(cfg),
             price_source="realtime_snapshot",
             max_position_weight=cfg.max_position_weight,
-            chinext_min_assets=cfg.chinext_min_assets)
-        log.info("上午撮合 %s：%d 笔", today, len(events))
+            chinext_min_assets=cfg.chinext_min_assets,
+            account_total_assets=equity_now)
+        if quote_rows:
+            save_quotes(conn, quote_rows)
+        # 成交后持仓可能变化，按“实时优先、缺价回退最近收盘”写当日估值快照。
+        prices: dict[str, float] = {}
+        for code in get_positions(conn):
+            price = quotes.get(code)
+            if price is None:
+                price, _, _, _ = position_price(conn, code)
+            if price is not None:
+                prices[code] = price
+        snap = mark_to_market(conn, today, prices)
+        log.info("上午撮合 %s：%d 笔，估值快照 %.2f",
+                 today, len(events), snap["total_assets"])
 
         # 订单已成功落库后才刷新行情信息；其失败绝不回滚订单，也绝不伪报成功掩盖订单失败。
         # 行业补全按配置上限分批推进，任何情况下都不会无界逐股请求。
