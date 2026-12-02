@@ -78,6 +78,9 @@ export interface AccountSnapshot {
   cum_return: number;
   peak_assets: number;
   max_drawdown: number;
+  /** 后端按当前持仓与最新价格合成的今日估值点，不是落库的收盘快照 */
+  is_live?: boolean;
+  price_source?: string;
 }
 
 export interface StatusResponse {

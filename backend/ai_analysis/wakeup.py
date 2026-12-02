@@ -43,7 +43,12 @@ from ..runtime.jobs import (
     finish_job,
 )
 from ..runtime.provenance import canonical_json
-from ..simulation.account import eligible_shares, get_account, get_positions
+from ..simulation.account import (
+    eligible_shares,
+    get_account,
+    get_positions,
+    mark_to_market,
+)
 from ..simulation.broker import create_order, process_pending_orders
 from ..simulation.planning import plan_buy, plan_sell
 from ..simulation.rules import board_buy_block_reason, is_chinext, is_star
@@ -1299,6 +1304,11 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
         _finish_leased(conn, job_name, biz_date, owner, "success",
                        f"actions={len(feasible)} orders={len(order_ids)} "
                        f"cancelled={len(cancelled_ids)}")
+        try:
+            # 唤醒成交后立刻刷新当日快照，避免页面汇总/曲线落后于持仓估值。
+            mark_to_market(conn, today, price_map)
+        except Exception:
+            log.warning("唤醒后刷新估值快照失败", exc_info=True)
         return {
             "status": "ok", "wakeup_id": wakeup_id, "run_id": run_id,
             "decision_at": decision_iso, "quote_at": quote_at,

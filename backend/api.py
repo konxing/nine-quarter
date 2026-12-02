@@ -5,6 +5,7 @@ import json
 import sqlite3
 import threading
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -93,6 +94,74 @@ def _latest_ai_review(conn: sqlite3.Connection) -> dict | None:
     for key in ("input_json", "input_sha256", "output_sha256"):
         latest.pop(key, None)
     return latest
+
+
+def _live_snapshot(account, positions: list[dict],
+                   snapshots: list[dict]) -> dict | None:
+    """用当前持仓与最新价格生成“今日估值点”，与持仓表严格同源。
+
+    仅在全部持仓都有价格时返回；写库的 account_daily 仍是历史快照，
+    这里只修正只读响应，避免页面顶部汇总和曲线落后于持仓最新价。
+    """
+    cash = float(account["cash"])
+    realized = float(account["realized_pnl"])
+    initial = float(account["initial_capital"])
+    now = datetime.now(ZoneInfo(settings.timezone))
+    today = now.date().isoformat()
+
+    if positions:
+        if any(p.get("market_value") is None for p in positions):
+            return None
+        market_value = sum(float(p["market_value"]) for p in positions)
+        unrealized = sum(float(p["unrealized_pnl"]) for p in positions)
+        dates = [p["price_date"] for p in positions if p.get("price_date")]
+        date = max(dates) if dates else today
+        realtime = any(p.get("price_source") == "realtime_snapshot"
+                       for p in positions)
+        price_source = "realtime_snapshot" if realtime else "daily_close"
+    else:
+        # 无持仓时总资产等于现金；现金/已实现盈亏未变化则不新增点。
+        if snapshots and abs(float(snapshots[0]["cash"]) - cash) < 1e-9 \
+                and abs(float(snapshots[0]["realized_pnl"]) - realized) < 1e-9:
+            return None
+        market_value = 0.0
+        unrealized = 0.0
+        date = today
+        price_source = "cash"
+
+    if snapshots and date < snapshots[0]["date"]:
+        return None
+    prev = next((s for s in snapshots if s["date"] < date), None)
+    prev_peak = float(prev["peak_assets"]) if prev and prev["peak_assets"] is not None \
+        else initial
+    prev_mdd = float(prev["max_drawdown"]) if prev and prev["max_drawdown"] is not None \
+        else 0.0
+    total = cash + market_value
+    peak = max(prev_peak, total)
+    dd = (peak - total) / peak if peak else 0.0
+    return {
+        "date": date, "cash": round(cash, 2),
+        "market_value": round(market_value, 2),
+        "total_assets": round(total, 2),
+        "unrealized_pnl": round(unrealized, 2),
+        "realized_pnl": round(realized, 2),
+        "cum_return": round(total / initial - 1, 6) if initial else 0.0,
+        "peak_assets": round(peak, 2),
+        "max_drawdown": round(max(prev_mdd, dd), 6),
+        "is_live": True,
+        "price_source": price_source,
+    }
+
+
+def _merge_live_snapshot(snapshots: list[dict],
+                         live: dict | None) -> list[dict]:
+    if live is None:
+        return snapshots
+    if not snapshots or live["date"] > snapshots[0]["date"]:
+        return [live, *snapshots]
+    if live["date"] == snapshots[0]["date"]:
+        return [live, *snapshots[1:]]
+    return snapshots
 
 
 @router.get("/health")
@@ -208,7 +277,6 @@ def account():
         positions = []
         lots = _rows(conn, "SELECT code,SUM(shares) shares,COALESCE(SUM(cost_amount),0) cost "
                            "FROM position_lots GROUP BY code HAVING SUM(shares)>0")
-        total_assets = snaps[0]["total_assets"] if snaps else acc["cash"]
         for lot in lots:
             code = lot["code"]
             price, price_source, price_time, price_date = position_price(conn, code)
@@ -240,8 +308,7 @@ def account():
                 "unrealized_pnl": unrealized_pnl,
                 "unrealized_pct": (unrealized_pnl / cost
                                    if priced and cost else None),
-                "weight": (round(mv / total_assets, 4)
-                           if priced and total_assets else None),
+                "weight": None,
                 "last_buy_date": ((last_buy["filled_date"] or last_buy["decision_date"])
                                   if last_buy else None),
                 "last_buy_price": last_buy["filled_price"] if last_buy else None,
@@ -249,6 +316,17 @@ def account():
                 "last_buy_order_id": last_buy["id"] if last_buy else None,
                 "ai_advice": dict(advice) if advice else None,
             })
+        live = _live_snapshot(acc, positions, snaps)
+        if live is not None and live.get("total_assets"):
+            view_total = float(live["total_assets"])
+        elif snaps and snaps[0]["total_assets"]:
+            view_total = float(snaps[0]["total_assets"])
+        else:
+            view_total = float(acc["cash"])
+        for p in positions:
+            if p["market_value"] is not None and view_total:
+                p["weight"] = round(float(p["market_value"]) / view_total, 4)
+        snaps = _merge_live_snapshot(snaps, live)
         return {
             "account": dict(acc), "snapshots": snaps, "positions": positions,
             "next_ai_wakeup": _next_ai_wakeup(conn),

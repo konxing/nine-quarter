@@ -80,7 +80,17 @@ export default function PortfolioPage() {
                   value={fmtMoney(
                     finiteNumber(latest ? latest.total_assets : data.account.account.cash)
                   )}
-                  note={latest ? `快照 ${latest.date}（收盘或盘中实时）` : "暂无快照，以可用资金计"}
+                  note={
+                    latest
+                      ? `${latest.is_live ? "当前估值" : "快照"} ${latest.date}（${
+                          latest.price_source === "realtime_snapshot"
+                            ? "盘中实时"
+                            : latest.price_source === "cash"
+                              ? "现金"
+                              : "收盘"
+                        }）`
+                      : "暂无快照，以可用资金计"
+                  }
                 />
                 <Stat
                   label="可用资金"

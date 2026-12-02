@@ -372,6 +372,31 @@ def test_account_ignores_malformed_ai_timestamps_without_crashing(client, frozen
     assert response.json()["latest_ai_review"] is None
 
 
+def test_account_live_valuation_replaces_same_day_stale_snapshot(client):
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO account_daily(date,cash,market_value,total_assets,unrealized_pnl,"
+            "realized_pnl,cum_return,peak_assets,max_drawdown) "
+            "VALUES ('2026-11-10',90000,10000,100000,0,0,0,100000,0)")
+        conn.commit()
+    finally:
+        conn.close()
+    seed_current_price(client, price=11.0, date="2026-11-10")
+
+    data = client.get("/api/account").json()
+
+    assert len(data["snapshots"]) == 1
+    live = data["snapshots"][0]
+    assert (live["date"], live["is_live"]) == ("2026-11-10", True)
+    assert live["market_value"] == 11000
+    assert live["total_assets"] == 101000
+    assert live["unrealized_pnl"] == 1000
+    assert live["cum_return"] == pytest.approx(0.01)
+    assert live["peak_assets"] == 101000
+    assert data["positions"][0]["weight"] == pytest.approx(11000 / 101000, abs=1e-4)
+
+
 def test_account_preserves_existing_response_and_descending_snapshots(client):
     conn = connect(settings.db_path)
     try:
@@ -398,7 +423,13 @@ def test_account_preserves_existing_response_and_descending_snapshots(client):
         "realized_pnl": 0,
         "updated_at": "2026-11-29 12:00:00",
     }
-    assert [snapshot["date"] for snapshot in data["snapshots"]] == ["2026-11-10", "2026-11-09"]
+    assert [snapshot["date"] for snapshot in data["snapshots"]] == [
+        "2026-11-29", "2026-11-10", "2026-11-09"]
+    live = data["snapshots"][0]
+    assert live["is_live"] is True
+    assert live["total_assets"] == 101000
+    assert live["unrealized_pnl"] == 1000
+    assert live["cum_return"] == pytest.approx(0.01)
     position = data["positions"][0]
     assert {
         "code", "name", "industry", "shares", "avg_cost", "latest_price", "price_date",

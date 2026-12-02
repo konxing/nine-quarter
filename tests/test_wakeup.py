@@ -412,6 +412,12 @@ def test_buy_candidate_executes_at_real_quote_after_decision(
     trade_at = datetime.fromisoformat(trade["trade_at"])
     assert trade_at > decision_at
     assert trade_at.astimezone(SH).date().isoformat() == "2026-11-30"
+    snap = conn.execute(
+        "SELECT * FROM account_daily ORDER BY date DESC LIMIT 1").fetchone()
+    assert snap is not None and snap["market_value"] > 0
+    assert snap["total_assets"] == pytest.approx(
+        conn.execute("SELECT cash FROM account").fetchone()["cash"]
+        + snap["market_value"], abs=0.01)
 
     wakeups = conn.execute("SELECT * FROM ai_wakeups ORDER BY id").fetchall()
     assert len(wakeups) == 2
