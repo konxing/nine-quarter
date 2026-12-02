@@ -144,8 +144,13 @@ class JobHeartbeat:
 
     def _run(self) -> None:
         while not self._stop.wait(self.interval):
-            if not heartbeat_job(self.db_path, self.job_name, self.biz_date,
-                                 self.owner, self.lease_seconds):
+            try:
+                ok = heartbeat_job(self.db_path, self.job_name, self.biz_date,
+                                   self.owner, self.lease_seconds)
+            except sqlite3.Error:
+                # 瞬时锁/IO 错误不结束心跳线程，下一周期继续续租。
+                continue
+            if not ok:
                 self.lost = True
                 return
 

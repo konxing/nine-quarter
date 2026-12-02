@@ -12,6 +12,7 @@ from __future__ import annotations
 from decimal import Decimal, ROUND_HALF_UP
 
 CHINEXT_MIN_ASSETS_DEFAULT = 500000.0
+STAR_MIN_ASSETS_DEFAULT = 500000.0
 
 
 def _code_num(code: str) -> str:
@@ -24,6 +25,11 @@ def is_chinext(code: str) -> bool:
     return _code_num(code).startswith(("300", "301"))
 
 
+def is_star(code: str) -> bool:
+    """科创板：688/689 开头。"""
+    return _code_num(code).startswith(("688", "689"))
+
+
 def chinext_buy_block_reason(code: str, total_assets: float,
                              min_assets: float = CHINEXT_MIN_ASSETS_DEFAULT) -> str:
     """创业板买入权限：账户总资产达到门槛前不允许买入；返回空串表示允许。"""
@@ -32,17 +38,26 @@ def chinext_buy_block_reason(code: str, total_assets: float,
     return ""
 
 
+def board_buy_block_reason(code: str, total_assets: float,
+                           chinext_min_assets: float = CHINEXT_MIN_ASSETS_DEFAULT,
+                           star_min_assets: float = STAR_MIN_ASSETS_DEFAULT) -> str:
+    """创业板/科创板买入权限（两板门槛可分别配置）；空串表示允许。"""
+    if is_star(code) and total_assets < star_min_assets:
+        return f"科创板需账户总资产达到 {star_min_assets:.0f} 元"
+    return chinext_buy_block_reason(code, total_assets, chinext_min_assets)
+
+
 def price_limit_pct(code: str, is_st: bool = False) -> float:
     """证券适用涨跌幅比例。
 
-    主板 10%；创业板 300/301、科创板 688/689 20%；ST/*ST 5%。
-    北交所（8xx/4xx/920）30%（本系统数据源暂不覆盖，仅规则预留）。
+    主板 10%；创业板 300/301、科创板 688/689 20%（含 ST/*ST）。
+    主板 ST/*ST 5%；北交所（8xx/4xx/920）30%（数据源暂不覆盖，仅规则预留）。
     """
     num = _code_num(code)
-    if is_st:
-        return 0.05
     if num.startswith(("300", "301", "688", "689")):
         return 0.20
+    if is_st:
+        return 0.05
     if num.startswith(("83", "87", "88", "43", "92")):
         return 0.30
     return 0.10

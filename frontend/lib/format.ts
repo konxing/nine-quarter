@@ -14,8 +14,9 @@ export function fmtMoney(v: number | null | undefined): string {
 /** 盈亏金额：带正负号 */
 export function fmtSignedMoney(v: number | null | undefined): string {
   if (v === null || v === undefined || Number.isNaN(v)) return DASH;
-  const sign = v > 0 ? "+" : "";
-  return `${sign}${fmtMoney(v)}`;
+  if (v > 0) return `+${fmtMoney(v)}`;
+  if (v < 0) return `-${fmtMoney(Math.abs(v))}`;
+  return fmtMoney(0);
 }
 
 /** 普通数字 */

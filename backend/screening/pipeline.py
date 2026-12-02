@@ -9,7 +9,7 @@ import datetime as dt
 import sqlite3
 from statistics import median
 
-from ..simulation.rules import is_chinext
+from ..simulation.rules import is_chinext, is_star
 from .filters import passes_filters
 from .indicators import compute_indicators, market_environment
 from .ranker import RULE_VERSION, prescreen
@@ -42,6 +42,7 @@ def run_prescreen(
     index_code: str = "sh.000001",
     lookback_calendar_days: int = 200,
     allow_chinext: bool = True,
+    allow_star: bool = True,
 ) -> dict:
     cutoff = (dt.date.fromisoformat(expected_date)
               - dt.timedelta(days=lookback_calendar_days)).isoformat()
@@ -62,6 +63,8 @@ def run_prescreen(
     passed: list[tuple[str, dict, dict]] = []
     for code, meta in stocks.items():
         if not allow_chinext and is_chinext(code):
+            continue
+        if not allow_star and is_star(code):
             continue
         ind = compute_indicators(bars_by_code.get(code, []), min_bars=min_history)
         ok, _reason = passes_filters(

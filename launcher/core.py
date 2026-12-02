@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 BACKEND_PORT = 8000
 FRONTEND_PORT = 3100
 ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
+FRONTEND_TITLE = "Nine Quarter"
 MIN_DATA_COVERAGE = 0.90
 INDEX_CODES = ("sh.000001", "sh.000300", "sz.399006")
 _REQUIRED_MODULES = ("fastapi", "uvicorn", "baostock", "akshare", "apscheduler",
@@ -249,6 +250,11 @@ def frontend_source_fingerprint(root: Path) -> str:
         digest.update(b"\0")
         digest.update(path.read_bytes())
         digest.update(b"\0")
+    # 版本号参与构建指纹：VERSION 变化时必须重建，否则页面会一直显示旧版本。
+    version = Path(root) / "VERSION"
+    if version.is_file():
+        digest.update(b"../VERSION\0")
+        digest.update(version.read_bytes())
     return digest.hexdigest()
 
 
@@ -275,10 +281,16 @@ def http_json(url: str, timeout: float = 2) -> dict:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
-def url_ok(url: str, timeout: float = 2) -> bool:
+def url_ok(url: str, timeout: float = 2, contains: str = "") -> bool:
+    """端口可访问即返回 True；给出 contains 时还要求页面包含该标记。"""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return 200 <= resp.status < 400
+            if not 200 <= resp.status < 400:
+                return False
+            if not contains:
+                return True
+            body = resp.read(300_000).decode("utf-8", errors="replace")
+            return contains in body
     except (urllib.error.URLError, TimeoutError, OSError):
         return False
 
@@ -301,10 +313,10 @@ def wait_until_ready(root: Path, backend_proc=None, frontend_proc=None,
                 return False, f"{BACKEND_PORT} 端口被非 nine-quarter 服务占用"
             if not health.get("ready"):
                 last = "后端已连接但尚未就绪"
-            elif url_ok(frontend_url):
+            elif url_ok(frontend_url, contains=FRONTEND_TITLE):
                 return True, "服务已就绪"
             else:
-                last = "后端已就绪，前端尚未可访问"
+                last = "后端已就绪，前端页面未确认（端口可能被其他程序占用）"
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             last = f"等待服务响应：{e}"
         remaining = deadline - time.monotonic()
@@ -319,9 +331,58 @@ def mask_key(key: str) -> str:
     return "****" + key[-4:] if len(key) > 8 else "****"
 
 
+_DOTENV_CACHE: dict[Path, tuple[float, dict[str, str]]] = {}
+
+
+def _dotenv(root: Path) -> dict[str, str]:
+    """读取项目 .env（只解析 KEY=VALUE，不依赖第三方库）。"""
+    path = Path(root) / ".env"
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return {}
+    cached = _DOTENV_CACHE.get(path)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    values: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            values[key] = value
+    _DOTENV_CACHE[path] = (mtime, values)
+    return values
+
+
+def env_value(root: Path, key: str, default: str = "") -> str:
+    """进程环境优先于 .env，与 backend/config.py 的加载顺序一致。"""
+    return os.environ.get(key) or _dotenv(Path(root)).get(key, default)
+
+
 def _db_path(root: Path) -> Path:
-    custom = os.environ.get("DB_PATH", "")
+    custom = env_value(Path(root), "DB_PATH")
     return Path(custom) if custom else Path(root) / "data" / "nine-quarter.db"
+
+
+def db_path(root: Path) -> Path:
+    return _db_path(Path(root))
+
+
+def _coverage_threshold(root: Path) -> float:
+    try:
+        value = float(env_value(Path(root), "MIN_DATA_COVERAGE", "0.9"))
+    except ValueError:
+        return MIN_DATA_COVERAGE
+    return max(0.0, min(1.0, value))
 
 
 def _read_settings(db: Path) -> dict[str, str]:
@@ -345,11 +406,11 @@ def _read_settings(db: Path) -> dict[str, str]:
 def read_ai_config(root: Path) -> dict:
     """页面保存的值优先于环境变量；Key 只回传掩码。"""
     stored = _read_settings(_db_path(Path(root)))
-    env_key = os.environ.get("AI_API_KEY") or os.environ.get("ARK_API_KEY", "")
-    env_base = os.environ.get("AI_BASE_URL") or (ARK_BASE_URL if env_key else "")
+    env_key = env_value(Path(root), "AI_API_KEY") or env_value(Path(root), "ARK_API_KEY")
+    env_base = env_value(Path(root), "AI_BASE_URL") or (ARK_BASE_URL if env_key else "")
     base = stored.get("ai_base_url") or env_base
     key = stored.get("ai_api_key") or env_key
-    model = stored.get("ai_model") or os.environ.get("AI_MODEL", "")
+    model = stored.get("ai_model") or env_value(Path(root), "AI_MODEL")
     configured = bool(base and key and model)
     return {
         "base_url": base, "model": model,
@@ -422,7 +483,8 @@ def python_deps_ok(py: Path) -> bool:
         return False
 
 
-def data_readiness(db_path: Path | str, now: dt.datetime | None = None) -> dict:
+def data_readiness(db_path: Path | str, now: dt.datetime | None = None,
+                   min_coverage: float = MIN_DATA_COVERAGE) -> dict:
     """Read-only completion gate: latest completed-day coverage plus every index.
 
     当天即使已经收盘，也可能还没发布或尚未调度更新；初始化门槛只要求
@@ -465,7 +527,8 @@ def data_readiness(db_path: Path | str, now: dt.datetime | None = None) -> dict:
             have = conn.execute(
                 "SELECT COUNT(DISTINCT b.code) FROM daily_bars b "
                 "JOIN stocks s ON s.code=b.code "
-                "WHERE b.date=? AND s.type='1' AND s.status='1'", (latest,)).fetchone()[0]
+                "WHERE b.date=? AND b.close IS NOT NULL "
+                "AND s.type='1' AND s.status='1'", (latest,)).fetchone()[0]
             coverage = have / active
             missing = []
             for code in INDEX_CODES:
@@ -475,12 +538,12 @@ def data_readiness(db_path: Path | str, now: dt.datetime | None = None) -> dict:
                 if row is None:
                     missing.append(code)
             state.update(have=have, coverage=coverage, missing_indices=missing)
-            state["ready"] = coverage >= MIN_DATA_COVERAGE and not missing
+            state["ready"] = coverage >= min_coverage and not missing
             detail = f"{latest} 覆盖率 {have}/{active} = {coverage:.1%}"
             if missing:
                 detail += f"；指数缺失：{', '.join(missing)}"
-            elif coverage < MIN_DATA_COVERAGE:
-                detail += f"；要求至少 {MIN_DATA_COVERAGE:.0%}"
+            elif coverage < min_coverage:
+                detail += f"；要求至少 {min_coverage:.0%}"
             state["detail"] = detail
             return state
         finally:
@@ -517,10 +580,10 @@ class Status:
 
     @property
     def needs_setup(self) -> bool:
+        """AI 未配置不阻塞进入控制台；页面内可随时补配。"""
         return not (self.python_ok and self.node_ok and self.python_deps
                     and self.node_modules and self.npm_ok
-                    and self.frontend_build and self.data_ready
-                    and self.ai.get("configured"))
+                    and self.frontend_build and self.data_ready)
 
 
 def detect(root: Path) -> Status:
@@ -551,7 +614,8 @@ def detect(root: Path) -> Status:
             backend_ready = False
     python_ok = python_runtime_ok()
     node_ok = node_runtime_ok()
-    data_state = data_readiness(db)
+    data_state = data_readiness(
+        db, min_coverage=_coverage_threshold(root))
     return Status(
         root=root, python_ok=python_ok, node_ok=node_ok,
         winget_ok=winget_executable() is not None, venv_python=py,
@@ -566,7 +630,9 @@ def detect(root: Path) -> Status:
         ai=read_ai_config(root),
         backend_open=backend_open, frontend_open=frontend_open,
         backend_ready=backend_ready,
-        frontend_ready=url_ok(f"http://127.0.0.1:{FRONTEND_PORT}/") if frontend_open else False,
+        frontend_ready=url_ok(
+            f"http://127.0.0.1:{FRONTEND_PORT}/", contains=FRONTEND_TITLE
+        ) if frontend_open else False,
     )
 
 
@@ -751,6 +817,15 @@ def run_intraday(root: Path, log, stop=None) -> int:
     if py is None:
         return -1
     return run_step([str(py), "-m", "backend.cli", "intraday"], Path(root), log, stop)
+
+
+def run_gap_audit(root: Path, log, stop=None) -> int:
+    """只读缺口审计：输出最近 60 个交易日的缺失/异常/停牌统计。"""
+    py = venv_python(Path(root))
+    if py is None:
+        return -1
+    return run_step([str(py), "-m", "backend.cli", "gaps", "--days", "60"],
+                    Path(root), log, stop)
 
 
 def _spawn(cmd: list[str], cwd: Path, log_path: Path):

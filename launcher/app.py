@@ -44,6 +44,7 @@ class App(tk.Tk):
         self._stop = threading.Event()
         self._backend = None
         self._frontend = None
+        self._starting = False
         self._service_watch_stop = threading.Event()
         self._status: core.Status | None = None
         self._step = 0
@@ -414,6 +415,7 @@ class App(tk.Tk):
         row4.pack(fill="x", pady=(10, 0))
         self._button(row4, "重跑首次引导", lambda: self._goto_wizard(), width=18).pack(side="left")
         self._button(row4, "补充行业/市值", self._task_info, width=14).pack(side="left", padx=8)
+        self._button(row4, "数据缺口审计", self._task_gaps, width=14).pack(side="left")
 
     def _goto_wizard(self):
         self._step = 0
@@ -486,6 +488,10 @@ class App(tk.Tk):
         self._run("补充行业/市值", lambda log, stop: core.refresh_stock_info(
             self.root_dir, log, stop))
 
+    def _task_gaps(self):
+        self._run("数据缺口审计", lambda log, stop: core.run_gap_audit(
+            self.root_dir, log, stop))
+
     def _task_daily(self):
         self._run("盘后完整流程", lambda log, stop: core.run_daily(self.root_dir, log, stop))
 
@@ -509,10 +515,10 @@ class App(tk.Tk):
 
     def _stored_key(self) -> str:
         import sqlite3
-        db = self.root_dir / "data" / "nine-quarter.db"
+        db = core.db_path(self.root_dir)
         if not db.exists():
-            import os
-            return os.environ.get("AI_API_KEY") or os.environ.get("ARK_API_KEY", "")
+            return (core.env_value(self.root_dir, "AI_API_KEY")
+                    or core.env_value(self.root_dir, "ARK_API_KEY"))
         try:
             conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
             row = conn.execute(
@@ -522,8 +528,8 @@ class App(tk.Tk):
                 return row[0]
         except sqlite3.Error:
             pass
-        import os
-        return os.environ.get("AI_API_KEY") or os.environ.get("ARK_API_KEY", "")
+        return (core.env_value(self.root_dir, "AI_API_KEY")
+                or core.env_value(self.root_dir, "ARK_API_KEY"))
 
     def _task_ai_save(self):
         base, model, key = self._ai_form_values()
@@ -543,7 +549,12 @@ class App(tk.Tk):
     # ---------- 服务起停 ----------
 
     def _start_all(self):
+        if self._starting:
+            self.log("启动流程正在进行中，请稍候…")
+            return
+        self._starting = True
         st = self._status
+        started = []
         self._service_watch_stop.set()
         self._service_watch_stop = threading.Event()
         try:
@@ -554,6 +565,7 @@ class App(tk.Tk):
             else:
                 self._backend = core.start_backend(
                     self.root_dir, self.root_dir / "logs" / "launcher-backend.log")
+                started.append(self._backend)
                 self.log(f"后端已启动（PID {self._backend.pid}），日志 logs/launcher-backend.log")
             if st and st.frontend_ready:
                 self.log("前端已就绪，跳过启动。")
@@ -562,8 +574,13 @@ class App(tk.Tk):
             else:
                 self._frontend = core.start_frontend(
                     self.root_dir, self.root_dir / "logs" / "launcher-frontend.log")
+                started.append(self._frontend)
                 self.log(f"前端已启动（PID {self._frontend.pid}），日志 logs/launcher-frontend.log")
         except Exception as e:  # noqa: BLE001
+            for proc in started:
+                core.stop_process(proc)
+            self._backend = self._frontend = None
+            self._starting = False
             messagebox.showerror("启动失败", str(e))
             return
 
@@ -583,6 +600,7 @@ class App(tk.Tk):
         self._watch_services()
 
     def _ready_opened(self):
+        self._starting = False
         if self._service_watch_stop.is_set():
             return
         self.log("服务已就绪，打开页面。")
@@ -590,6 +608,7 @@ class App(tk.Tk):
         self._open_page()
 
     def _service_failed(self, message):
+        self._starting = False
         self.log(f"服务未就绪：{message}")
         messagebox.showerror("服务未就绪", message)
         self.refresh_status()
@@ -619,11 +638,20 @@ class App(tk.Tk):
         self.refresh_status()
 
     def _stop_all(self):
+        self._starting = False
         self._service_watch_stop.set()
-        core.stop_process(self._backend)
-        core.stop_process(self._frontend)
+        stopped = []
+        if self._backend is not None:
+            core.stop_process(self._backend)
+            stopped.append("后端")
+        if self._frontend is not None:
+            core.stop_process(self._frontend)
+            stopped.append("前端")
         self._backend = self._frontend = None
-        self.log("已停止由启动器拉起的服务。")
+        if stopped:
+            self.log(f"已停止由启动器拉起的服务（{'、'.join(stopped)}）。")
+        else:
+            self.log("没有由启动器拉起的服务；外部或此前保留的服务不会被停止。")
         self.after(1200, self.refresh_status)
 
     def _open_page(self):

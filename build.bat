@@ -8,7 +8,8 @@ cd /d "%~dp0"
 if not defined NQ_BOOTSTRAPPED (
   echo [0/2] Check and install Python / Node.js prerequisites
   powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\bootstrap-prereqs.ps1"
-  exit /b %errorlevel%
+  if errorlevel 1 goto :fail
+  exit /b 0
 )
 
 echo [1/2] Python virtual environment

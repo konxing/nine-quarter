@@ -11,6 +11,10 @@ from pathlib import Path
 from ..ai_analysis.client import AIError
 from ..ai_analysis.prompts import REVIEW_PROMPT_VERSION, REVIEW_SYSTEM
 from ..ai_analysis.wakeup import (
+    DEFAULT_AFTER_MINUTES,
+    DEFER_OPEN_TIME,
+    MAX_AFTER_DAYS,
+    MIN_AFTER_MINUTES,
     beijing_now,
     parse_next_reviews,
     pending_wakeups,
@@ -215,7 +219,11 @@ def _render_md(quant: dict, report: dict, ai_status: str) -> str:
 
 def run_review(conn, client, review_date: str, target_date: str,
                reports_dir: Path, index_code: str = "sh.000300",
-               now=None, wakeup_max_pending: int = 5) -> dict:
+               now=None, wakeup_max_pending: int = 5,
+               wakeup_min_after_minutes: int = MIN_AFTER_MINUTES,
+               wakeup_max_after_days: int = MAX_AFTER_DAYS,
+               wakeup_default_minutes: int = DEFAULT_AFTER_MINUTES,
+               wakeup_open_time: str = DEFER_OPEN_TIME) -> dict:
     reports_dir = Path(reports_dir)
     reports_dir.mkdir(parents=True, exist_ok=True)
     update_outcomes(conn, review_date, index_code)
@@ -257,14 +265,16 @@ def run_review(conn, client, review_date: str, target_date: str,
     wakeup_reason = ""
     wakeup_rejected: list[str] = []
     with transaction(conn):
-        conn.execute(
-            "INSERT INTO reviews(review_date,target_date,ai_status,quant_json,report_md,ai_raw,created_at) "
-            "VALUES (?,?,?,?,?,?,datetime('now')) "
-            "ON CONFLICT(review_date) DO UPDATE SET target_date=excluded.target_date, "
-            "ai_status=excluded.ai_status, quant_json=excluded.quant_json, "
-            "report_md=excluded.report_md, ai_raw=excluded.ai_raw",
-            (review_date, target_date, ai_status, json.dumps(quant, ensure_ascii=False),
-             report_md, json.dumps(raw, ensure_ascii=False)))
+        # 已成功的复盘不因后续失败重跑而覆盖；失败尝试仍写入 provenance。
+        if not (already_ok and ai_status != "ok"):
+            conn.execute(
+                "INSERT INTO reviews(review_date,target_date,ai_status,quant_json,report_md,ai_raw,created_at) "
+                "VALUES (?,?,?,?,?,?,datetime('now')) "
+                "ON CONFLICT(review_date) DO UPDATE SET target_date=excluded.target_date, "
+                "ai_status=excluded.ai_status, quant_json=excluded.quant_json, "
+                "report_md=excluded.report_md, ai_raw=excluded.ai_raw",
+                (review_date, target_date, ai_status, json.dumps(quant, ensure_ascii=False),
+                 report_md, json.dumps(raw, ensure_ascii=False)))
         record_review_attempt(conn, {
             "review_date": review_date,
             "target_date": target_date,
@@ -311,20 +321,32 @@ def run_review(conn, client, review_date: str, target_date: str,
             has_existing = bool(quant["scheduled_wakeups"])
             scheduled_times, wakeup_fallback, wakeup_rejected = parse_next_reviews(
                 report, now if now is not None else beijing_now(),
+                min_after_minutes=wakeup_min_after_minutes,
+                max_after_days=wakeup_max_after_days,
+                default_minutes=wakeup_default_minutes,
                 fallback_allowed=not has_existing)
             next_wakeup_ids, next_wakeups_at, schedule_rejected = schedule_wakeups(
                 conn, scheduled_times, "daily_review",
                 "AI 复盘成功，安排下次唤醒",
-                max_pending=wakeup_max_pending, fallback=wakeup_fallback)
+                max_pending=wakeup_max_pending, fallback=wakeup_fallback,
+                open_time=wakeup_open_time)
             wakeup_rejected.extend(schedule_rejected)
             next_wakeup_at = next_wakeups_at[0] if next_wakeups_at else None
             wakeup_fallback = wakeup_fallback and bool(next_wakeup_ids)
             if wakeup_fallback:
-                wakeup_reason = "复盘未给出有效下次时间，60 分钟兜底"
+                wakeup_reason = (
+                    f"复盘未给出有效下次时间，{wakeup_default_minutes} 分钟兜底")
             elif next_wakeups_at:
                 wakeup_reason = f"AI 复盘成功，安排 {len(next_wakeups_at)} 个下次唤醒"
             else:
                 wakeup_reason = "；".join(wakeup_rejected)
+
+    if already_ok and ai_status != "ok":
+        kept = conn.execute(
+            "SELECT report_md FROM reviews WHERE review_date=?",
+            (review_date,)).fetchone()
+        if kept is not None and kept["report_md"]:
+            report_md = kept["report_md"]
 
     try:
         (reports_dir / f"{review_date}.md").write_text(report_md, encoding="utf-8")

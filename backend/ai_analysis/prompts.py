@@ -3,7 +3,7 @@ from __future__ import annotations
 
 PICK_PROMPT_VERSION = "pick-v5"
 REVIEW_PROMPT_VERSION = "review-v6"
-WAKEUP_PROMPT_VERSION = "wakeup-v6"
+WAKEUP_PROMPT_VERSION = "wakeup-v7"
 
 PICK_SYSTEM = """你是一名严谨的 A 股短线研究助手，研究周期为 1～5 个交易日。
 你的任务：在 Python 已初筛出的候选股票中做横向比较，选出值得重点关注的股票。
@@ -118,18 +118,28 @@ WAKEUP_SYSTEM = """你是一名 A 股模拟投资唤醒决策助手。系统会�
    全局最多 max_pending_wakeups 条，达到上限后新增会被拒绝。
    显式空数组表示不新增；全部非法/缺失且没有已有排表时系统用 60 分钟兜底。
    也兼容单个 next_review 对象。
-10. 可按需查看历史行情：需要日/周/月价格时，本轮只输出
-    {"data_requests":[{"code":"代码","period":"day|week|month","limit":60}]}
-    每轮最多 5 条，最多 3 轮；limit 范围日线 1~120、周线 1~60、月线 1~36；
-    代码只能来自 candidate_codes 或 held_codes。出现 data_requests 时不要同时给 actions。
+10. 可按需查看历史与盘中行情：本轮只输出
+    {"data_requests":[{"code":"代码","period":"day|week|month|1m|5m|15m|30m|60m|tick|realtime","limit":60}]}
+    每轮最多 5 条，最多 3 轮；limit 范围日线 1~120、周线 1~60、月线 1~36、
+    分时 1~240、逐笔 1~200。
+    day/week/month 为本地历史 K 线；1m/5m/15m/30m/60m 为最新交易日分时 K 线；
+    tick 返回最新交易日逐笔汇总（主动买卖量、VWAP、5 分钟量价分布）与最近逐笔；
+    realtime 返回最新价、开高低、量额与买卖五档。
+    分时/逐笔/盘口都带 quote_date、quote_time 或 trade_date、is_today；不得把
+    上一交易日的数据说成今日。行情不可用时会返回 error，不得编造或假设成交。
+    代码只能来自 candidate_codes、held_codes 或 pending_orders 中的代码。
+    出现 data_requests 时不要同时给 actions。
     系统把结果放进 research_history 后再次调用你；取数轮次用尽后必须给最终 JSON。
-    行情字段：label/start/end/open/high/low/close/pct_chg/amplitude/volume/amount，
+    历史行情字段：label/start/end/open/high/low/close/pct_chg/amplitude/volume/amount，
     pct_chg 与 amplitude 均为百分比数值（如 1.25 表示 1.25%）。
 11. 非交易日不会执行；没有真实行情时系统不会成交。
 12. positions 与 account 是当前真实持仓与资金。position_count>0 或
    is_fully_cash=false 时，不得声称“空仓/100%现金/全部卖出”。
-   quotes 中 available=false 表示该代码实时行情不可用；此时不得假设价格、
-   成交或已卖出/已清仓，应如实说明无法确认，并避免盲挂限价单。
+   quotes 为最新快照，含 latest/open/preclose/high/low、volume/amount、
+   quote_date/quote_time 与 bids/asks 五档；available=false 表示该代码实时
+   行情不可用；stale=true 表示快照不属于今天，不得当作今日现价或据此成交。
+   这些情况下不得假设价格、成交或已卖出/已清仓，应如实说明无法确认，
+   并避免盲挂限价单。
 13. data_priority 为可选对象，用于系统决定盘后日线更新的先后顺序：
     {"codes":["按优先顺序排列的代码"],"reason":"为什么先更新这些股票"}
     codes 只能来自 candidate_codes 或 held_codes，不得包含其他代码；

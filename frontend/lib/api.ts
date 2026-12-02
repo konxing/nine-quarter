@@ -160,7 +160,7 @@ export interface PicksResponse {
   decision: DailyDecision | null;
   market_env: MarketEnv | null;
   rule_version?: string | null;
-  candidate_count?: number;
+  candidate_count?: number | null;
   attempt_no?: number | null;
 }
 
@@ -191,12 +191,14 @@ export interface Position {
   price_source?: "realtime_snapshot" | "daily_close" | string | null;
   /** 实时快照抓取时间（ISO） */
   price_time?: string | null;
-  market_value: number;
-  unrealized_pnl: number;
-  /** 小数比例；成本为零时为 null */
+  /** 是否有可用价格；无行情时市值/盈亏/仓位均为 null，不得用成本价冒充 */
+  valuation_available?: boolean;
+  market_value: number | null;
+  unrealized_pnl: number | null;
+  /** 小数比例；成本为零或无行情时为 null */
   unrealized_pct: number | null;
-  /** 小数比例 */
-  weight: number;
+  /** 小数比例；无行情时为 null */
+  weight: number | null;
   last_buy_date: string | null;
   last_buy_price: number | null;
   last_buy_reason: string | null;
@@ -221,10 +223,10 @@ export interface AIReviewRun {
   wakeup_id: number;
   run_at: string;
   trigger: string;
-  input_json: string;
-  input_sha256: string;
+  input_json?: string;
+  input_sha256?: string;
   raw_output: string | null;
-  output_sha256: string | null;
+  output_sha256?: string | null;
   status: string;
   error: string | null;
   next_review_at: string | null;

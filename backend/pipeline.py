@@ -19,6 +19,7 @@ from .ai_analysis.client import AIClient, AIError
 from .ai_analysis.history import build_history
 from .ai_analysis.prompts import PICK_PROMPT_VERSION
 from .ai_analysis.stock_pick import PickValidationError, build_payload, pick_stocks
+from .ai_analysis.wakeup import capture_quotes
 from .config import (
     MORNING_INDUSTRY_LIMIT_DEFAULT,
     MORNING_INDUSTRY_LIMIT_MAX,
@@ -29,6 +30,7 @@ from .data_sources.calendar import is_trading_day, prev_trading_day
 from .data_sources.collector import active_stock_codes
 from .data_sources.info import refresh_market_info
 from .data_sources.news_collect import collect_news
+from .data_sources.sina_source import reported_quote_at
 from .data_sources.update import (
     ensure_calendar,
     latest_available_date,
@@ -90,6 +92,14 @@ def _bars_on(conn, date, codes=None) -> dict[str, dict]:
         q += " AND code IN (%s)" % ",".join("?" * len(codes))
         params += list(codes)
     return {r["code"]: dict(r) for r in conn.execute(q, params)}
+
+
+def _is_st_on(conn: sqlite3.Connection, code: str, date: str) -> int:
+    """盘中快照没有 ST 标记，沿用最近一个不晚于当日的真实标记。"""
+    row = conn.execute(
+        "SELECT is_st FROM daily_bars WHERE code=? AND date<=? "
+        "ORDER BY date DESC LIMIT 1", (code, date)).fetchone()
+    return int(row["is_st"] or 0) if row is not None else 0
 
 
 def _save_screen(conn, screen: dict) -> None:
@@ -226,7 +236,8 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
         fill_events = process_pending_orders(
             conn, target, bars_today, cfg.order_expire_days, _cost_kwargs(cfg),
             max_position_weight=cfg.max_position_weight,
-            chinext_min_assets=cfg.chinext_min_assets)
+            chinext_min_assets=cfg.chinext_min_assets,
+            star_min_assets=cfg.star_min_assets)
 
         # 3 收盘估值
         held = list(get_positions(conn).keys())
@@ -239,7 +250,8 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
             conn, target, prescreen_count=cfg.prescreen_count,
             min_history=cfg.min_history_bars, min_avg_amount=cfg.min_avg_amount_20d,
             min_price=cfg.min_price, exclude_st=cfg.exclude_st,
-            allow_chinext=snap["total_assets"] >= cfg.chinext_min_assets)
+            allow_chinext=snap["total_assets"] >= cfg.chinext_min_assets,
+            allow_star=snap["total_assets"] >= cfg.star_min_assets)
         _save_screen(conn, screen)
         cand_codes = [c["code"] for c in screen["candidates"]]
 
@@ -304,7 +316,8 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
                               if held else 0.0)
                 plan = plan_buy(p, snap["total_assets"], acc["cash"],
                                 cfg.max_position_weight, held_value=held_value,
-                                chinext_min_assets=cfg.chinext_min_assets)
+                                chinext_min_assets=cfg.chinext_min_assets,
+                                star_min_assets=cfg.star_min_assets)
                 if plan:
                     oid = create_order(conn, target, plan["code"], plan["name"], "buy",
                                        plan["target_weight"], plan["planned_shares"],
@@ -319,7 +332,11 @@ def run_daily(conn: sqlite3.Connection, cfg: Settings, today: str | None = None,
         if prev:
             rv = run_review(conn, client or _NoAIClient(), target, prev,
                             cfg.reports_dir,
-                            wakeup_max_pending=cfg.wakeup_max_pending)
+                            wakeup_max_pending=cfg.wakeup_max_pending,
+                            wakeup_min_after_minutes=cfg.wakeup_min_after_minutes,
+                            wakeup_max_after_days=cfg.wakeup_max_after_days,
+                            wakeup_default_minutes=cfg.wakeup_default_minutes,
+                            wakeup_open_time=cfg.wakeup_open_time)
             review_status = rv["ai_status"]
             review_result = rv
 
@@ -396,11 +413,9 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
     """盘中快照执行：不依赖当日完整日线，用实时快照撮合挂单并刷新估值。
 
     与 run_daily 的区别：run_daily 是盘后完整流程，强制当日日线已发布；
-    本函数只用于盘中手动触发，行情来源是 AKShare 实时快照。拿不到快照的
-    代码记录为 missing，绝不伪造价格。快照时间统一取抓取完成后的
-    Asia/Shanghai 时间，同日订单仍需 trade_at > decision_at。
+    本函数用于盘中手动触发。拿不到快照的代码记为 missing。撮合优先采用
+    数据源的行情时点，同日订单要求 trade_at > decision_at。
     """
-    from .data_sources.akshare_source import fetch_realtime
     today = today or beijing_today()
     cfg.ensure_dirs()
     ensure_account(conn, cfg.initial_capital)
@@ -422,26 +437,30 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
         prices: dict[str, float] = {}
         missing: list[str] = []
         quote_rows: list[tuple[str, str, float, str]] = []
-        quote_at = (now or dt.datetime.now(ZoneInfo("Asia/Shanghai"))).isoformat()
+        quote_map = capture_quotes(codes)
+        captured = now or dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+        quote_at = captured.isoformat()
         for code in codes:
-            rt = fetch_realtime(code)
-            latest = rt.get("latest") if rt else None
-            preclose = rt.get("preclose") if rt else None
-            if latest is None or preclose is None:
+            quote = quote_map.get(code) or {}
+            latest = quote.get("latest")
+            preclose = quote.get("preclose")
+            high = quote.get("high")
+            low = quote.get("low")
+            volume = quote.get("volume")
+            if (quote.get("available") is False or quote.get("stale")
+                    or latest is None or preclose is None
+                    or high is None or low is None or volume is None):
                 missing.append(code)
                 continue
-            latest = float(latest)
-            high = float(rt.get("high") or latest)
-            low = float(rt.get("low") or latest)
             bars[code] = {
-                "open": latest, "high": max(high, latest), "low": min(low, latest),
-                "close": latest, "preclose": float(preclose), "volume": 1,
-                "trade_status": 1, "is_st": 0,
+                "open": float(latest), "high": float(high), "low": float(low),
+                "close": float(latest), "preclose": float(preclose),
+                "volume": float(volume), "trade_status": 1,
+                "is_st": _is_st_on(conn, code, today),
+                "trade_at": (reported_quote_at(quote) or captured).isoformat(),
             }
-            prices[code] = latest
-            quote_rows.append((code, today, latest, quote_at))
-        for bar in bars.values():
-            bar["trade_at"] = quote_at
+            prices[code] = float(latest)
+            quote_rows.append((code, today, float(latest), quote_at))
         cash = get_account(conn)["cash"]
         account_assets = cash + sum(
             pos["shares"] * prices.get(code, pos["avg_cost"])
@@ -451,7 +470,9 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
             price_source="realtime_snapshot",
             max_position_weight=cfg.max_position_weight,
             chinext_min_assets=cfg.chinext_min_assets,
-            account_total_assets=account_assets)
+            star_min_assets=cfg.star_min_assets,
+            account_total_assets=account_assets,
+            unavailable_codes=set(missing))
         if quote_rows:
             save_quotes(conn, quote_rows)
         for code in get_positions(conn):
@@ -509,32 +530,36 @@ def run_order_poll(conn: sqlite3.Connection, cfg: Settings,
         return {"status": "idle", "reason": "无待成交委托", "fills": 0,
                 "quotes": 0, "next_interval": max_seconds}
 
-    from .data_sources.akshare_source import fetch_realtime
     codes = sorted({row["code"] for row in pending})
+    quotes = capture_quotes(codes)
     bars: dict[str, dict] = {}
     prices: dict[str, float] = {}
     missing: list[str] = []
     quote_rows: list[tuple[str, str, float, str]] = []
     quote_at = now.isoformat()
     for code in codes:
-        rt = fetch_realtime(code)
-        latest = rt.get("latest") if rt else None
-        preclose = rt.get("preclose") if rt else None
-        if latest is None or preclose is None:
+        quote = quotes.get(code) or {}
+        latest = quote.get("latest")
+        preclose = quote.get("preclose")
+        high = quote.get("high")
+        low = quote.get("low")
+        volume = quote.get("volume")
+        # 缺任一关键字段或行情非当日，都视为不可成交，不用最新价/假成交量补齐。
+        if (quote.get("available") is False or quote.get("stale")
+                or latest is None or preclose is None
+                or high is None or low is None or volume is None):
             missing.append(code)
             continue
-        latest = float(latest)
-        high = max(float(rt.get("high") or latest), latest)
-        low = min(float(rt.get("low") or latest), latest)
         bars[code] = {
-            "open": latest, "high": high, "low": low, "close": latest,
-            "preclose": float(preclose), "volume": 1, "trade_status": 1, "is_st": 0,
+            "open": float(latest), "high": float(high), "low": float(low),
+            "close": float(latest), "preclose": float(preclose),
+            "volume": float(volume), "trade_status": 1,
+            "is_st": _is_st_on(conn, code, today),
+            "trade_at": (reported_quote_at(quote) or now).isoformat(),
         }
-        prices[code] = latest
-        quote_rows.append((code, today, latest, quote_at))
+        prices[code] = float(latest)
+        quote_rows.append((code, today, float(latest), quote_at))
 
-    for bar in bars.values():
-        bar["trade_at"] = quote_at
     cash = get_account(conn)["cash"]
     account_assets = cash + sum(
         pos["shares"] * prices.get(code, pos["avg_cost"])
@@ -544,6 +569,7 @@ def run_order_poll(conn: sqlite3.Connection, cfg: Settings,
         price_source="realtime_snapshot",
         max_position_weight=cfg.max_position_weight,
         chinext_min_assets=cfg.chinext_min_assets,
+        star_min_assets=cfg.star_min_assets,
         account_total_assets=account_assets,
         ignore_missing_bars=True)
     remaining = [dict(r) for r in conn.execute(
@@ -579,7 +605,6 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
     订单失败 -> 任务失败（不刷新行情信息、不伪报成功）。
     行情信息失败/降级 -> 已成功订单不回滚，任务仍成功并明确记录降级原因。
     """
-    from .data_sources.akshare_source import fetch_realtime
     today = today or beijing_today()
     ensure_account(conn, cfg.initial_capital)
     try:
@@ -597,30 +622,43 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
             "SELECT DISTINCT code FROM orders WHERE status='pending' AND decision_date<?",
             (today,)).fetchall()
         quote_at = dt.datetime.now(ZoneInfo(cfg.timezone)).isoformat()
+        held_codes = set(get_positions(conn))
+        quote_map = capture_quotes(sorted({r["code"] for r in pending}
+                                          | held_codes))
         bars: dict[str, dict] = {}
         quotes: dict[str, float] = {}
         quote_rows: list[tuple[str, str, float, str]] = []
+        missing_pending: list[str] = []
         for r in pending:
-            rt = fetch_realtime(r["code"])
-            if not rt or rt.get("latest") is None or rt.get("preclose") is None:
+            code = r["code"]
+            quote = quote_map.get(code) or {}
+            latest = quote.get("latest")
+            preclose = quote.get("preclose")
+            high = quote.get("high")
+            low = quote.get("low")
+            volume = quote.get("volume")
+            if (quote.get("available") is False or quote.get("stale")
+                    or latest is None or preclose is None
+                    or high is None or low is None or volume is None):
+                missing_pending.append(code)
                 continue
-            latest = float(rt["latest"])
-            bars[r["code"]] = {
-                "open": latest, "high": rt.get("high") or latest,
-                "low": rt.get("low") or latest, "close": latest,
-                "preclose": rt["preclose"], "volume": 1, "trade_status": 1, "is_st": 0,
+            bars[code] = {
+                "open": float(latest), "high": float(high), "low": float(low),
+                "close": float(latest), "preclose": float(preclose),
+                "volume": float(volume), "trade_status": 1,
+                "is_st": _is_st_on(conn, code, today),
             }
-            quotes[r["code"]] = latest
-            quote_rows.append((r["code"], today, latest, quote_at))
+            quotes[code] = float(latest)
+            quote_rows.append((code, today, float(latest), quote_at))
         # 持仓也要在开盘后刷新估值，页面不能一直停在昨日收盘。
-        held_codes = set(get_positions(conn))
         for code in sorted(held_codes - set(quotes)):
-            rt = fetch_realtime(code)
-            if not rt or rt.get("latest") is None:
+            quote = quote_map.get(code) or {}
+            latest = quote.get("latest")
+            if (quote.get("available") is False or quote.get("stale")
+                    or latest is None):
                 continue
-            latest = float(rt["latest"])
-            quotes[code] = latest
-            quote_rows.append((code, today, latest, quote_at))
+            quotes[code] = float(latest)
+            quote_rows.append((code, today, float(latest), quote_at))
         ensure_job_owner(conn, "morning", today, owner)
         cash_now = get_account(conn)["cash"]
         equity_now = cash_now
@@ -636,7 +674,9 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
             price_source="realtime_snapshot",
             max_position_weight=cfg.max_position_weight,
             chinext_min_assets=cfg.chinext_min_assets,
-            account_total_assets=equity_now)
+            star_min_assets=cfg.star_min_assets,
+            account_total_assets=equity_now,
+            unavailable_codes=set(missing_pending))
         if quote_rows:
             save_quotes(conn, quote_rows)
         # 成交后持仓可能变化，按“实时优先、缺价回退最近收盘”写当日估值快照。

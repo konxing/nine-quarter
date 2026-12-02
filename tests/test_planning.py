@@ -88,6 +88,14 @@ class TestPlanSell:
         p = plan_sell("sh.600000", "浦发", action="reduce", held_shares=1000, reason="减仓")
         assert p["planned_shares"] == 500
 
+    def test_reduce_is_whole_lot(self):
+        p = plan_sell("sh.600000", "浦发", action="reduce", held_shares=250, reason="减仓")
+        assert p["planned_shares"] == 100
+        p = plan_sell("sh.600000", "浦发", action="reduce", held_shares=150, reason="减仓")
+        assert p["planned_shares"] == 100
+        p = plan_sell("sh.600000", "浦发", action="reduce", held_shares=50, reason="减仓")
+        assert p["planned_shares"] == 50
+
     def test_hold_returns_none(self):
         assert plan_sell("sh.600000", "x", action="hold", held_shares=1000, reason="") is None
 

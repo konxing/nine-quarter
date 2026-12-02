@@ -897,7 +897,11 @@ function AIWakeupCard({
                     {runView === null ? (
                       <span className="hint">无法解析本次决策摘要</span>
                     ) : runView.actions.length === 0 ? (
-                      <span className="hint">AI 本轮未提出交易动作</span>
+                      <span className="hint">
+                        {review.status === "failed"
+                          ? "本次唤醒失败，未产生交易动作"
+                          : "AI 本轮未提出交易动作"}
+                      </span>
                     ) : (
                       <ul className="wakeup-action-list">
                         {runView.actions.map((a, index) => (

@@ -94,6 +94,16 @@ class TestDetect:
         assert core.frontend_built(root) is False
         assert core.detect(root).frontend_build is False
 
+    def test_version_change_invalidates_frontend_build(self, root):
+        build = root / "frontend" / ".next" / "BUILD_ID"
+        build.parent.mkdir(parents=True)
+        build.write_text("test-build", encoding="utf-8")
+        (root / "VERSION").write_text("3.1.0", encoding="utf-8")
+        core.write_frontend_build_stamp(root)
+        assert core.frontend_built(root) is True
+        (root / "VERSION").write_text("3.2.0", encoding="utf-8")
+        assert core.frontend_built(root) is False
+
     def test_missing_frontend_build_requires_setup(self, root, monkeypatch):
         monkeypatch.setattr(core, "python_deps_ok", lambda py: True)
         monkeypatch.setattr(core, "npm_executable", lambda: "npm.cmd")
@@ -262,11 +272,41 @@ class TestDetect:
         assert core.run_intraday(root, lambda m: None) == 0
         assert calls[0][1:] == ["-m", "backend.cli", "intraday"]
 
+    def test_run_gap_audit_invokes_gaps_cli(self, root, monkeypatch):
+        calls = []
+        monkeypatch.setattr(core, "venv_python", lambda root: Path("python.exe"))
+        monkeypatch.setattr(core, "run_step",
+                            lambda cmd, cwd, log, stop=None: calls.append(cmd) or 0)
+        assert core.run_gap_audit(root, lambda m: None) == 0
+        assert calls[0][1:] == ["-m", "backend.cli", "gaps", "--days", "60"]
+
     def test_port_open_false_when_nothing_listening(self):
         assert core.port_open(_free_port()) is False
 
 
 class TestAIConfig:
+    def test_dotenv_paths_and_ai_settings_are_read(self, root, monkeypatch):
+        for k in ("DB_PATH", "AI_BASE_URL", "AI_API_KEY", "AI_MODEL", "ARK_API_KEY"):
+            monkeypatch.delenv(k, raising=False)
+        db = root / "custom" / "alt.db"
+        db.parent.mkdir()
+        (root / ".env").write_text(
+            f"DB_PATH={db}\nAI_BASE_URL=https://example.test/v1\n"
+            "AI_API_KEY=sk-dotenv-123456\nAI_MODEL=ep-dotenv\n",
+            encoding="utf-8")
+        assert core.env_value(root, "DB_PATH") == str(db)
+        assert core.db_path(root) == db
+        ai = core.read_ai_config(root)
+        assert ai["base_url"] == "https://example.test/v1"
+        assert ai["model"] == "ep-dotenv"
+        assert ai["key_configured"] is True
+        assert ai["source"] == "env"
+
+    def test_process_env_wins_over_dotenv(self, root, monkeypatch):
+        (root / ".env").write_text("DB_PATH=from-dotenv.db\n", encoding="utf-8")
+        monkeypatch.setenv("DB_PATH", "from-process.db")
+        assert core.env_value(root, "DB_PATH") == "from-process.db"
+
     def test_save_then_read_masked(self, root, monkeypatch):
         for k in ("AI_BASE_URL", "AI_API_KEY", "AI_MODEL", "ARK_API_KEY"):
             monkeypatch.delenv(k, raising=False)

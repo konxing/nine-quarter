@@ -145,8 +145,9 @@ def run_result(conn, wakeup_id, cfg, client, monkeypatch, clock=None,
 
 
 @pytest.fixture(autouse=True)
-def _no_bulk_network(monkeypatch):
+def _no_live_network(monkeypatch):
     from backend.ai_analysis import wakeup as wakeup_mod
+    monkeypatch.setattr(wakeup_mod, "fetch_realtime_batch", lambda codes: {})
     monkeypatch.setattr(wakeup_mod, "fetch_realtime_bulk", lambda codes: {})
 
 
@@ -227,6 +228,7 @@ def test_explicit_time_range_boundaries(offset, valid):
     {"next_review": {"after_minutes": "abc"}},
     {"next_review": {"after_minutes": True}},
     {"next_review": {"after_minutes": 0}},
+    {"next_review": {"after_minutes": 1e308}},
     {"next_review": {"next_review_at": "not-a-time"}},
     {"next_review": {"next_review_at": "2026-12-01"}},
 ])
@@ -661,6 +663,96 @@ def test_missing_single_quotes_fall_back_to_bulk_snapshot(conn, cfg, monkeypatch
         "SELECT raw_output FROM ai_review_runs").fetchone()[0])["audit"]
     assert audit["quotes_available"] == 1
     assert audit["quotes_missing"] == []
+
+
+def test_batch_quotes_are_preferred_and_keep_depth(conn, cfg, monkeypatch):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    batch_quote = dict(
+        quote(), volume=1000.0, amount=10200.0,
+        quote_date="2026-11-30", quote_time="10:00:00",
+        bids=[{"price": 10.19, "volume": 100}],
+        asks=[{"price": 10.21, "volume": 200}])
+    monkeypatch.setattr(
+        wakeup_mod, "fetch_realtime_batch",
+        lambda codes: {code: dict(batch_quote) for code in codes})
+    feed = QuoteFeed({})
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "hold", "reason": "继续观察"}
+    ], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(), quotes=feed)
+
+    assert result["status"] == "ok"
+    assert feed.calls == []  # 批量源已覆盖，不再逐只请求
+    payload = json.loads(conn.execute(
+        "SELECT input_json FROM ai_review_runs").fetchone()[0])
+    entry = payload["quotes"]["sh.600000"]
+    assert entry["source"] == "sina_realtime"
+    assert entry["quote_time"] == "10:00:00"
+    assert entry["bids"][0] == {"price": 10.19, "volume": 100}
+    assert entry["asks"][0] == {"price": 10.21, "volume": 200}
+
+
+def test_execution_quotes_also_use_batch_source(conn, cfg, monkeypatch):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    clock = FakeClock()
+    timestamps = []
+
+    def batch_quotes(codes):
+        reported = clock.current
+        timestamps.append(reported)
+        return {code: dict(quote(latest=10.2), quote_date=reported.date().isoformat(),
+                           quote_time=reported.strftime("%H:%M:%S")) for code in codes}
+
+    monkeypatch.setattr(
+        wakeup_mod, "fetch_realtime_batch", batch_quotes)
+    feed = QuoteFeed({})
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1,
+         "limit_price": 10.5, "reason": "突破"}
+    ], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=clock, quotes=feed)
+
+    assert result["status"] == "ok", result
+    assert feed.calls == []
+    order = conn.execute("SELECT * FROM orders").fetchone()
+    assert order["status"] == "filled"
+    assert order["filled_price"] == pytest.approx(10.2)
+    trade = conn.execute("SELECT trade_at FROM trades").fetchone()
+    assert datetime.fromisoformat(trade["trade_at"]) == timestamps[-1]
+
+
+@pytest.mark.parametrize("quote_date,quote_time", [
+    ("2026-11-29", "15:00:00"), ("2026-11-30", "09:59:00"),
+])
+def test_stale_batch_snapshot_is_not_used_for_execution(
+        conn, cfg, monkeypatch, quote_date, quote_time):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    stale_quote = dict(quote(), quote_date=quote_date, quote_time=quote_time)
+    monkeypatch.setattr(
+        wakeup_mod, "fetch_realtime_batch",
+        lambda codes: {code: dict(stale_quote) for code in codes})
+    client = FakeClient({"actions": [
+        {"code": "sh.600000", "action": "buy", "weight": 0.1,
+         "limit_price": 10.5, "reason": "突破"}
+    ], "next_review": _next_review(50)})
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(),
+                        quotes=QuoteFeed({"sh.600000": quote()}))
+
+    assert result["status"] == "failed"
+    assert "无法获取真实执行行情" in result["error"]
+    assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 0
+    payload = json.loads(conn.execute(
+        "SELECT input_json FROM ai_review_runs").fetchone()[0])
+    assert payload["quotes"]["sh.600000"].get("stale", False) == (quote_date != "2026-11-30")
 
 
 def test_sell_held_uses_plan_sell_and_fills_same_day(conn, cfg, monkeypatch):
@@ -1706,6 +1798,68 @@ def test_wakeup_research_round_uses_local_history_and_audits(
     audit = json.loads(run["raw_output"])["audit"]
     assert audit["research"][0]["requests"][0]["period"] == "week"
     assert audit["research"][0]["data"][0]["bars"][0]["close"] == 10.2
+
+
+def test_wakeup_research_accepts_intraday_period(conn, cfg, monkeypatch):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    seed_screen(conn)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = SeqClient([
+        {"data_requests": [
+            {"code": "sh.600000", "period": "5m", "limit": 30},
+            {"code": "sh.600000", "period": "tick", "limit": 20},
+        ]},
+        {"actions": [], "next_review": _next_review()},
+    ])
+    seen = []
+    monkeypatch.setattr(
+        wakeup_mod, "build_intraday",
+        lambda code, period, limit: seen.append((code, period, limit)) or {
+            "code": code, "period": period, "trade_date": "2026-11-30",
+            "is_today": True, "bars": [{"close": 10.2}],
+            "summary": {"net_buy_volume": 100.0},
+        })
+    result = run_result(conn, watcher, cfg, client, monkeypatch,
+                        clock=FakeClock(),
+                        quotes=QuoteFeed({"sh.600000": quote()}))
+    assert result["status"] == "ok"
+    assert result["research_rounds"] == 1
+    assert seen == [("sh.600000", "5m", 30), ("sh.600000", "tick", 20)]
+    audit = json.loads(conn.execute(
+        "SELECT raw_output FROM ai_review_runs").fetchone()[0])["audit"]
+    assert audit["research"][0]["requests"][0]["period"] == "5m"
+    assert audit["research"][0]["data"][0]["is_today"] is True
+    assert audit["research"][0]["data"][1]["summary"]["net_buy_volume"] == 100.0
+
+
+def test_pending_order_code_gets_quote_and_research_access(
+        conn, cfg, monkeypatch):
+    from backend.ai_analysis import wakeup as wakeup_mod
+    seed_screen(conn)
+    create_order(conn, "2026-11-30", "sh.600001", "邯郸", "buy",
+                 0.1, 100, 9.0, "昨日挂单", limit_price=9.0)
+    watcher = seed_wake(conn, NOW - timedelta(minutes=1))
+    client = SeqClient([
+        {"data_requests": [
+            {"code": "sh.600001", "period": "realtime"}]},
+        {"actions": [], "next_review": _next_review()},
+    ])
+    seen = []
+    monkeypatch.setattr(
+        wakeup_mod, "build_intraday",
+        lambda code, period, limit: seen.append((code, period, limit)) or {
+            "code": code, "period": period, "quote": {"latest": 10.2},
+            "is_today": True,
+        })
+    result = run_result(
+        conn, watcher, cfg, client, monkeypatch, clock=FakeClock(),
+        quotes=QuoteFeed({"sh.600000": quote(), "sh.600001": quote()}))
+    assert result["status"] == "ok"
+    assert seen == [("sh.600001", "realtime", 1)]
+    payload = json.loads(conn.execute(
+        "SELECT input_json FROM ai_review_runs").fetchone()[0])
+    assert payload["allowed_codes"]["pending"] == ["sh.600001"]
+    assert "sh.600001" in payload["quotes"]
 
 
 def test_wakeup_input_lists_existing_schedule_and_skips_automatic_fallback(

@@ -25,6 +25,7 @@ def app(tmp_path, monkeypatch):
     (tmp_path / "frontend" / "node_modules" / "next").mkdir(parents=True)
     for k in ("AI_BASE_URL", "AI_API_KEY", "AI_MODEL", "ARK_API_KEY"):
         monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(App, "refresh_status", lambda self, initial=False: None)
     a = App(tmp_path)
     a.withdraw()
     yield a
@@ -130,23 +131,23 @@ class TestScrollablePanels:
 
 
 class TestWizard:
-    def test_restart_after_backfill_lands_directly_on_ai_step(self, app, tmp_path):
+    def test_restart_after_backfill_opens_console_without_ai(self, app, tmp_path):
         app._apply_status(_status(tmp_path, bars=0), initial=True)
         assert app._step == 1
         app._apply_status(_status(tmp_path, bars=514924, stocks=5565,
                                   ai={"configured": False, "model": "",
                                       "key_configured": False, "key_masked": "",
                                       "base_url": "", "source": "none"}), initial=True)
-        assert app._step == 2
+        assert app._mode_label.cget("text") == "控制台"
 
-    def test_lands_on_first_incomplete_step(self, app, tmp_path):
-        """环境与数据都就绪、只差 AI 时，引导应直接停在 AI 配置这一步。"""
+    def test_ready_environment_opens_console_without_ai(self, app, tmp_path):
+        """环境和数据就绪后，可以进入控制台并稍后配置 AI。"""
         app._apply_status(_status(tmp_path, ai={"configured": False, "model": "",
                                                 "key_configured": False,
                                                 "key_masked": "", "base_url": "",
                                                 "source": "none"}), initial=True)
         app.update()
-        assert app._step == 2
+        assert app._mode_label.cget("text") == "控制台"
 
     def test_lands_on_data_step_when_no_bars(self, app, tmp_path):
         app._apply_status(_status(tmp_path, bars=0), initial=True)

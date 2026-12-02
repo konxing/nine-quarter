@@ -9,7 +9,6 @@ import pytest
 
 from backend import pipeline
 from backend.config import Settings
-from backend.data_sources import akshare_source
 from backend.db import SCHEMA
 from backend.simulation.account import ensure_account
 from backend.simulation.broker import create_order
@@ -41,7 +40,12 @@ def cfg(tmp_path):
 
 def _rt(latest=10.2, preclose=10.0):
     return {"latest": latest, "open": 10.0, "preclose": preclose,
-            "high": max(latest, 10.3), "low": min(latest, 9.9)}
+            "high": max(latest, 10.3), "low": min(latest, 9.9),
+            "volume": 1_000_000}
+
+
+def _feed(latest=10.2, preclose=10.0):
+    return lambda codes: {code: _rt(latest, preclose) for code in codes}
 
 
 class TestTradingSession:
@@ -81,7 +85,7 @@ class TestRunOrderPoll:
     def test_no_pending_orders_does_not_call_quote_api(self, conn, cfg, monkeypatch):
         def forbidden(code):
             raise AssertionError("无待成交委托时不应请求行情")
-        monkeypatch.setattr(akshare_source, "fetch_realtime", forbidden)
+        monkeypatch.setattr(pipeline, "capture_quotes", forbidden)
         now = datetime(2026, 11, 10, 10, 0, tzinfo=SH)
         result = pipeline.run_order_poll(conn, cfg, now=now)
         assert result["status"] == "idle"
@@ -89,8 +93,8 @@ class TestRunOrderPoll:
         assert result["next_interval"] == pytest.approx(15.0)
 
     def test_off_session_does_not_call_quote_api(self, conn, cfg, monkeypatch):
-        monkeypatch.setattr(akshare_source, "fetch_realtime",
-                            lambda code: (_ for _ in ()).throw(AssertionError))
+        monkeypatch.setattr(pipeline, "capture_quotes",
+                            lambda codes: (_ for _ in ()).throw(AssertionError))
         create_order(conn, "2026-11-09", "sh.600000", "浦发", "buy",
                      0.1, 1000, 10.0, "等待")
         result = pipeline.run_order_poll(
@@ -100,7 +104,7 @@ class TestRunOrderPoll:
     def test_limit_not_reached_keeps_order_pending(self, conn, cfg, monkeypatch):
         oid = create_order(conn, "2026-11-09", "sh.600000", "浦发", "buy",
                            0.1, 1000, 10.0, "等待", limit_price=9.8)
-        monkeypatch.setattr(akshare_source, "fetch_realtime", lambda code: _rt())
+        monkeypatch.setattr(pipeline, "capture_quotes", _feed())
         result = pipeline.run_order_poll(
             conn, cfg, now=datetime(2026, 11, 10, 10, 0, tzinfo=SH))
         assert result["status"] == "success"
@@ -113,8 +117,7 @@ class TestRunOrderPoll:
     def test_near_limit_shortens_next_interval(self, conn, cfg, monkeypatch):
         create_order(conn, "2026-11-09", "sh.600000", "浦发", "buy",
                      0.1, 1000, 10.0, "等待", limit_price=10.0)
-        monkeypatch.setattr(akshare_source, "fetch_realtime",
-                            lambda code: _rt(latest=10.01))
+        monkeypatch.setattr(pipeline, "capture_quotes", _feed(latest=10.01))
         result = pipeline.run_order_poll(
             conn, cfg, now=datetime(2026, 11, 10, 10, 0, tzinfo=SH))
         assert result["fills"] == 0
@@ -123,7 +126,7 @@ class TestRunOrderPoll:
     def test_limit_reached_fills_at_snapshot(self, conn, cfg, monkeypatch):
         oid = create_order(conn, "2026-11-09", "sh.600000", "浦发", "buy",
                            0.1, 1000, 10.0, "等待", limit_price=10.5)
-        monkeypatch.setattr(akshare_source, "fetch_realtime", lambda code: _rt())
+        monkeypatch.setattr(pipeline, "capture_quotes", _feed())
         result = pipeline.run_order_poll(
             conn, cfg, now=datetime(2026, 11, 10, 10, 0, tzinfo=SH))
         assert result["fills"] == 1
@@ -138,7 +141,7 @@ class TestRunOrderPoll:
     def test_missing_quote_keeps_order_pending(self, conn, cfg, monkeypatch):
         oid = create_order(conn, "2026-11-09", "sh.600000", "浦发", "buy",
                            0.1, 1000, 10.0, "等待", limit_price=10.5)
-        monkeypatch.setattr(akshare_source, "fetch_realtime", lambda code: None)
+        monkeypatch.setattr(pipeline, "capture_quotes", lambda codes: {})
         result = pipeline.run_order_poll(
             conn, cfg, now=datetime(2026, 11, 10, 10, 0, tzinfo=SH))
         assert result["missing_quotes"] == ["sh.600000"]

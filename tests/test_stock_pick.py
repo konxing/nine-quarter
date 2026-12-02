@@ -91,6 +91,18 @@ class TestValidatePicks:
         with pytest.raises(ValueError):
             validate_picks({"picks": [bad]}, [_cand()], 0.20)
 
+    def test_non_numeric_weight_raises_value_error(self):
+        bad = _pick()
+        bad["suggested_weight"] = {"bad": 1}
+        with pytest.raises(ValueError):
+            validate_picks({"picks": [bad]}, [_cand()], 0.20)
+
+    def test_non_string_reason_raises_value_error(self):
+        bad = _pick()
+        bad["reason"] = {"bad": 1}
+        with pytest.raises(ValueError):
+            validate_picks({"picks": [bad]}, [_cand()], 0.20)
+
     def test_duplicate_code_deduped(self):
         out = validate_picks({"picks": [_pick(), _pick()]}, [_cand()], 0.20)
         assert len(out["picks"]) == 1

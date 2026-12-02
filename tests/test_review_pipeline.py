@@ -145,6 +145,15 @@ class TestRunReview:
         run_review(conn, _Stub(_REVIEW), "2026-11-09", "2026-11-06", tmp_path)
         assert conn.execute("SELECT COUNT(*) n FROM reviews").fetchone()["n"] == 1
 
+    def test_failed_rerun_does_not_overwrite_successful_review(self, conn, tmp_path):
+        first = run_review(conn, _Stub(_REVIEW), "2026-11-09", "2026-11-06", tmp_path)
+        assert first["ai_status"] == "ok"
+        rerun = run_review(conn, _Fail(), "2026-11-09", "2026-11-06", tmp_path)
+        assert rerun["ai_status"] == "failed"
+        row = conn.execute("SELECT ai_status FROM reviews").fetchone()
+        assert row["ai_status"] == "ok"
+        assert (tmp_path / "2026-11-09.md").read_text(encoding="utf-8") == first["report_md"]
+
     def test_retry_after_ai_failure_saves_side_effects(self, conn, tmp_path):
         """当日 AI 先失败、重试成功时，建议/持仓判断仍应写入且不重复。"""
         run_review(conn, _Fail(), "2026-11-09", "2026-11-06", tmp_path)

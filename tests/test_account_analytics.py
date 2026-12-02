@@ -227,9 +227,12 @@ def test_account_old_position_has_null_buy_analytics_without_fabricating_reason(
     position = client.get("/api/account").json()["positions"][0]
 
     assert position["cost_amount"] == 10000
-    assert position["unrealized_pct"] == 0.0
+    assert position["unrealized_pct"] is None
     assert position["latest_price"] is None
-    assert position["market_value"] == 10000
+    assert position["valuation_available"] is False
+    assert position["market_value"] is None
+    assert position["unrealized_pnl"] is None
+    assert position["weight"] is None
     assert position["last_buy_date"] is None
     assert position["last_buy_price"] is None
     assert position["last_buy_reason"] is None
@@ -342,10 +345,7 @@ def test_account_latest_review_is_newest_valid_run_time_then_id(client):
         "wakeup_id": 1,
         "run_at": "2026-11-29T12:30:00Z",
         "trigger": "scheduled",
-        "input_json": '{"account":{}}',
-        "input_sha256": "input-hash",
         "raw_output": '{"actions":[]}',
-        "output_sha256": "output-hash",
         "status": "ok",
         "error": "",
         "next_review_at": "",

@@ -105,7 +105,12 @@ def mark_to_market(conn: sqlite3.Connection, date: str,
     for code, p in positions.items():
         px = prices.get(code)
         if px is None:
-            px = p["avg_cost"]
+            # 停牌/缺当日价时用最近可得真实收盘，避免成本价扭曲总资产与回撤。
+            row = conn.execute(
+                "SELECT close FROM daily_bars WHERE code=? AND date<=? "
+                "AND close IS NOT NULL ORDER BY date DESC LIMIT 1",
+                (code, date)).fetchone()
+            px = float(row["close"]) if row is not None else p["avg_cost"]
         mv += p["shares"] * px
         total_cost += p["cost_amount"]
     total_assets = acc["cash"] + mv

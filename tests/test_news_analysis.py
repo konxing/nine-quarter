@@ -54,5 +54,19 @@ class TestNewsAnalysis:
         res = analyze_news_batch(_Stub(out), _items(), [])
         assert res == {}
 
+    def test_unknown_id_not_written(self):
+        out = [{"id": 999, "sentiment": "positive", "horizon": "short",
+                "affected_codes": [], "verified": True, "relevant": True}]
+        res = analyze_news_batch(_Stub(out), _items(), [])
+        assert res == {}
+
+    def test_string_false_flags_are_false(self):
+        out = [{"id": 1, "sentiment": "positive", "horizon": "short",
+                "affected_codes": [], "verified": "false",
+                "relevant": "false"}]
+        res = analyze_news_batch(_Stub(out), _items(), [])
+        assert res[1]["verified"] is False
+        assert res[1]["relevant"] is False
+
     def test_empty_items(self):
         assert analyze_news_batch(_Stub([]), [], []) == {}

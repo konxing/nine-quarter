@@ -8,6 +8,7 @@ import pytest
 
 from backend.ai_analysis.history import build_history, clamp_limit
 from backend.ai_analysis.research import (
+    ALL_PERIODS,
     ResearchError,
     chat_with_research,
     normalize_data_requests,
@@ -141,6 +142,23 @@ class TestResearchLoop:
             set(codes))
         assert len(valid) == 5
         assert any("上限" in item for item in rejected)
+
+    def test_intraday_periods_require_explicit_allowlist(self):
+        raw = {"data_requests": [
+            {"code": "sh.600000", "period": "5m", "limit": 999},
+            {"code": "sh.600000", "period": "tick", "limit": 999},
+        ]}
+        valid, rejected = normalize_data_requests(raw, {"sh.600000"})
+        assert valid == []
+        assert all("day/week/month" in item for item in rejected)
+
+        valid, rejected = normalize_data_requests(
+            raw, {"sh.600000"}, allowed_periods=ALL_PERIODS)
+        assert rejected == []
+        assert valid == [
+            {"code": "sh.600000", "period": "5m", "limit": 120},
+            {"code": "sh.600000", "period": "tick", "limit": 200},
+        ]
 
     def test_more_than_three_rounds_raises(self):
         client = SeqClient([

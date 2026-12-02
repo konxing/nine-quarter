@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import math
+
 from .prompts import PICK_SYSTEM, build_user_prompt
 from .research import chat_with_research
 
@@ -73,12 +75,18 @@ def validate_picks(ai_output: dict, candidates: list[dict],
         if action not in _ACTIONS:
             raise ValueError(f"非法 action: {action}")
         for f in _REQUIRED_TEXT:
-            if not p.get(f):
-                raise ValueError(f"缺少必填字段 {f}（{code}）")
+            value = p.get(f)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"缺少或非法必填字段 {f}（{code}）")
         level = p.get("potential_level", "medium")
         if level not in _LEVELS:
             level = "medium"
-        weight = float(p.get("suggested_weight", 0.0) or 0.0)
+        try:
+            weight = float(p.get("suggested_weight", 0.0) or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"建议仓位非法（{code}）") from exc
+        if not math.isfinite(weight):
+            raise ValueError(f"建议仓位非法（{code}）")
         weight = max(0.0, min(weight, max_weight))
         if action == "watch":
             weight = 0.0

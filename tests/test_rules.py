@@ -8,6 +8,7 @@ from decimal import Decimal
 import pytest
 
 from backend.simulation.rules import (
+    board_buy_block_reason,
     can_sell_t1,
     fill_check_buy,
     fill_check_sell,
@@ -31,6 +32,10 @@ class TestPriceLimits:
     def test_st_5pct(self):
         assert price_limit_pct("sh.600000", is_st=True) == 0.05
 
+    def test_st_on_chinext_and_star_keeps_20pct(self):
+        assert price_limit_pct("sz.300750", is_st=True) == 0.20
+        assert price_limit_pct("sh.688981", is_st=True) == 0.20
+
     def test_limit_price_round_half_up(self):
         # 10.05 * 1.1 = 11.055 -> 四舍五入 11.06（不是银行家舍入 11.05）
         upper, lower = limit_prices("sh.600000", preclose=10.05, is_st=False)
@@ -41,6 +46,17 @@ class TestPriceLimits:
         upper, lower = limit_prices("sz.300750", preclose=100.0, is_st=False)
         assert upper == 120.0
         assert lower == 80.0
+
+
+class TestBoardPermission:
+    def test_star_requires_500k(self):
+        assert "科创板" in board_buy_block_reason("sh.688981", 100000, 100000, 500000)
+        assert board_buy_block_reason("sh.688981", 500000, 100000, 500000) == ""
+
+    def test_chinext_and_star_thresholds_independent(self):
+        assert "创业板" in board_buy_block_reason("sz.300750", 50000, 100000, 500000)
+        assert board_buy_block_reason("sz.300750", 100000, 100000, 500000) == ""
+        assert board_buy_block_reason("sh.600000", 0, 100000, 500000) == ""
 
 
 class TestLotSize:

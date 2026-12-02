@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 from ..config import Settings
 from ..data_sources.akshare_source import fetch_realtime, fetch_realtime_bulk
 from ..data_sources.calendar import is_trading_day, next_trading_day
+from ..data_sources.sina_source import fetch_realtime_batch, reported_quote_at
 from ..db import transaction
 from ..migrations import SCHEMA_VERSION
 from ..runtime.jobs import (
@@ -45,11 +46,17 @@ from ..runtime.provenance import canonical_json
 from ..simulation.account import eligible_shares, get_account, get_positions
 from ..simulation.broker import create_order, process_pending_orders
 from ..simulation.planning import plan_buy, plan_sell
-from ..simulation.rules import chinext_buy_block_reason, is_chinext
+from ..simulation.rules import board_buy_block_reason, is_chinext, is_star
 from .client import AIClient, AIError
 from .history import build_history
+from .intraday import INTRADAY_PERIODS, build_intraday
 from .prompts import WAKEUP_PROMPT_VERSION, WAKEUP_SYSTEM
-from .research import MAX_REQUESTS_PER_ROUND, MAX_ROUNDS, chat_with_research
+from .research import (
+    ALL_PERIODS,
+    MAX_REQUESTS_PER_ROUND,
+    MAX_ROUNDS,
+    chat_with_research,
+)
 
 log = logging.getLogger("nine-quarter.wakeup")
 
@@ -130,7 +137,10 @@ def _parse_review_spec(spec, now: dt.datetime, *,
         minutes = spec.get("after_minutes")
         if (isinstance(minutes, (int, float)) and not isinstance(minutes, bool)
                 and math.isfinite(float(minutes))):
-            target = now + dt.timedelta(minutes=float(minutes))
+            try:
+                target = now + dt.timedelta(minutes=float(minutes))
+            except (OverflowError, ValueError):
+                return None
     if target is None:
         return None
     target = target.astimezone(SHANGHAI)
@@ -533,10 +543,34 @@ def _normalize_quote(raw) -> dict | None:
             or latest <= 0 or preclose <= 0 or high <= 0 or low <= 0):
         return None
     open_ = _num(raw.get("open"))
-    return {
+    normalized = {
         "latest": latest, "open": open_ if open_ is not None and open_ > 0 else None,
         "preclose": preclose, "high": high, "low": low,
     }
+    for key in ("volume", "amount"):
+        value = _num(raw.get(key))
+        if value is not None:
+            normalized[key] = value
+    for key in ("quote_date", "quote_time"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            normalized[key] = value.strip()
+    for key in ("bids", "asks"):
+        levels = raw.get(key)
+        if not isinstance(levels, list):
+            continue
+        clean = []
+        for level in levels[:5]:
+            if not isinstance(level, dict):
+                continue
+            price = _num(level.get("price"))
+            volume = _num(level.get("volume"))
+            if price is None or price <= 0:
+                continue
+            clean.append({"price": round(price, 3), "volume": volume})
+        if clean:
+            normalized[key] = clean
+    return normalized
 
 
 def _load_candidates(conn, today: str | None = None) -> list[dict]:
@@ -603,29 +637,52 @@ def _pending_orders_map(conn) -> dict[tuple[str, str], dict]:
 
 
 def _capture_quotes(codes: list[str]) -> dict[str, dict]:
+    """批量实时优先，东方财富兜底；来源和时间逐条记录，失败绝不补价。"""
     quotes: dict[str, dict] = {}
     missing: list[str] = []
+    today = _now().date().isoformat()
+    try:
+        batch = fetch_realtime_batch(codes)
+    except Exception as exc:
+        log.warning("新浪批量行情异常，转东方财富兜底：%s", exc)
+        batch = {}
     for code in codes:
-        raw = fetch_realtime(code)
-        captured_at = _iso(_now()) if raw else None
-        normalized = _normalize_quote(raw)
+        normalized = _normalize_quote(batch.get(code))
         if normalized is None:
             quotes[code] = {"available": False}
             missing.append(code)
         else:
-            quotes[code] = dict(normalized, captured_at=captured_at,
-                                source="akshare_realtime")
+            entry = dict(normalized, captured_at=_iso(_now()),
+                         source="sina_realtime")
+            if entry.get("quote_date") and entry["quote_date"] != today:
+                entry["stale"] = True
+            quotes[code] = entry
     if not missing:
         return quotes
-    # 单只盘口接口集体失败时，用一次全市场快照兜底；仍拿不到就保持不可用。
+    # 新浪批量失败时，用一次东方财富全市场快照兜底。
     bulk = fetch_realtime_bulk(missing)
+    still_missing: list[str] = []
     for code in missing:
         normalized = _normalize_quote(bulk.get(code))
         if normalized is None:
+            still_missing.append(code)
             continue
         quotes[code] = dict(normalized, captured_at=_iso(_now()),
                             source="akshare_bulk_snapshot")
+    # 最后才逐只请求，避免正常路径触发东方财富 push2 限流。
+    for code in still_missing:
+        raw = fetch_realtime(code)
+        normalized = _normalize_quote(raw)
+        if normalized is None:
+            continue
+        quotes[code] = dict(normalized, captured_at=_iso(_now()),
+                            source="akshare_realtime")
     return quotes
+
+
+def capture_quotes(codes: list[str]) -> dict[str, dict]:
+    """供订单轮询复用的批量实时行情抓取（新浪优先、东财兜底）。"""
+    return _capture_quotes(codes)
 
 
 def _estimate_equity(conn, prices: dict[str, float]) -> float:
@@ -633,7 +690,12 @@ def _estimate_equity(conn, prices: dict[str, float]) -> float:
     total = cash
     for code, pos in get_positions(conn).items():
         price = prices.get(code)
-        total += pos["shares"] * (price if price is not None else pos["avg_cost"])
+        if price is None:
+            row = conn.execute(
+                "SELECT close FROM daily_bars WHERE code=? AND close IS NOT NULL "
+                "ORDER BY date DESC LIMIT 1", (code,)).fetchone()
+            price = float(row["close"]) if row is not None else pos["avg_cost"]
+        total += pos["shares"] * price
     return total
 
 
@@ -646,16 +708,33 @@ def _latest_total_assets(conn, as_of: str) -> float:
     return _estimate_equity(conn, {})
 
 
+def _research_data(conn, code: str, period: str, limit: int,
+                  as_of: str) -> dict:
+    """唤醒取数：分时/逐笔走实时源，日/周/月仍走本地历史库。"""
+    if period in INTRADAY_PERIODS:
+        return build_intraday(code, period, limit)
+    return build_history(conn, code, period, limit, as_of=as_of)
+
+
 def _build_input(conn, cfg: Settings, wakeup_id: int, client,
                  today: str) -> tuple[dict, list[str], dict[str, dict]]:
     candidates = _load_candidates(conn, today)
-    # 不足 50 万时，旧 screen_runs 中残留的创业板候选也不能送到 AI 眼前。
-    if _latest_total_assets(conn, today) < cfg.chinext_min_assets:
+    # 资产不足时，旧 screen_runs 中残留的创业板/科创板候选也不能送到 AI 眼前。
+    assets = _latest_total_assets(conn, today)
+    if assets < cfg.chinext_min_assets:
         candidates = [c for c in candidates if not is_chinext(c["code"])]
+    if assets < cfg.star_min_assets:
+        candidates = [c for c in candidates if not is_star(c["code"])]
     candidate_codes = [c["code"] for c in candidates]
     positions = _positions_view(conn, today)
     held_codes = [p["code"] for p in positions]
-    quote_codes = sorted(set(candidate_codes) | set(held_codes))
+    pending_orders = [dict(r) for r in conn.execute(
+        "SELECT id,decision_date,code,name,side,limit_price,planned_shares,reason "
+        "FROM orders WHERE status='pending' ORDER BY id")]
+    pending_codes = sorted({row["code"] for row in pending_orders})
+    # 待成交委托即使不在候选/持仓中，AI 撤销前也需要它的现价。
+    quote_codes = sorted(set(candidate_codes) | set(held_codes)
+                         | set(pending_codes))
     quotes = _capture_quotes(quote_codes)
 
     price_map: dict[str, float] = {}
@@ -687,15 +766,14 @@ def _build_input(conn, cfg: Settings, wakeup_id: int, client,
         "positions": positions,
         "recent_trades": _recent_trades(conn),
         "recent_orders": _recent_orders(conn),
-        "pending_orders": [dict(r) for r in conn.execute(
-            "SELECT id,decision_date,code,name,side,limit_price,planned_shares,reason "
-            "FROM orders WHERE status='pending' ORDER BY id")],
+        "pending_orders": pending_orders,
         "scheduled_wakeups": pending_wakeups(conn, exclude_id=wakeup_id),
         "candidates": candidate_rows,
         "quotes": quotes,
         "allowed_codes": {
             "candidates": candidate_codes,
             "held": held_codes,
+            "pending": pending_codes,
         },
         "constraints": {
             "max_position_weight": cfg.max_position_weight,
@@ -738,6 +816,10 @@ def _bar_from_quote(conn, code: str, quote: dict | None, today: str) -> dict | N
     normalized = _normalize_quote(quote)
     if normalized is None:
         return None
+    quote_date = normalized.get("quote_date")
+    if quote_date and quote_date != today:
+        # 盘前或源滞后时会返回上一交易日快照，不能当作今日成交价。
+        return None
     if normalized["high"] <= normalized["low"]:
         return None
     latest = normalized["latest"]
@@ -755,18 +837,45 @@ def _fetch_execution_bars(conn, codes: list[str], decision_at: dt.datetime,
     """抓取成交行情并统一盖章；任何不足都记录缺失代码（不伪造）。"""
     missing: list[str] = []
     bars: dict[str, dict] = {}
+    try:
+        batch = fetch_realtime_batch(codes)
+    except Exception as exc:
+        log.warning("执行前批量行情异常，转逐只兜底：%s", exc)
+        batch = {}
+    source_times: dict[str, dt.datetime] = {}
     for code in codes:
-        bar = _bar_from_quote(conn, code, fetch_realtime(code), today)
+        raw = batch.get(code)
+        reported_at = reported_quote_at(raw) if isinstance(raw, dict) else None
+        if reported_at is not None and reported_at <= decision_at:
+            missing.append(code)
+            continue
+        bar = _bar_from_quote(conn, code, raw, today)
+        if bar is None:
+            quote_date = ((raw or {}).get("quote_date")
+                          if isinstance(raw, dict) else None)
+            if reported_at is not None or (quote_date and quote_date != today):
+                # 带时间的行情不可用时，保留缺失状态，避免用无时点行情覆盖。
+                missing.append(code)
+                continue
+            # 批量源缺失时才逐只请求，正常路径不再触发东方财富限流。
+            bar = _bar_from_quote(conn, code, fetch_realtime(code), today)
         if bar is None:
             missing.append(code)
         else:
             bars[code] = bar
+            if reported_at is not None:
+                source_times[code] = reported_at
     quote_at = _now()
     if quote_at <= decision_at:
         quote_at = decision_at + dt.timedelta(microseconds=1)
     stamp = _iso(quote_at)
-    for bar in bars.values():
-        bar["trade_at"] = stamp
+    for code in list(bars):
+        reported_at = source_times.get(code)
+        if reported_at is not None and reported_at > quote_at:
+            missing.append(code)
+            del bars[code]
+            continue
+        bars[code]["trade_at"] = _iso(reported_at) if reported_at is not None else stamp
     return bars, stamp, missing
 
 
@@ -963,11 +1072,16 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
             payload, candidate_codes, held_map = _build_input(
                 conn, cfg, wakeup_id, client, today)
             user_input = canonical_json(payload)
+            research_codes = set(candidate_codes) | set(held_map)
+            research_codes |= {
+                row["code"] for row in payload.get("pending_orders", [])
+                if isinstance(row, dict) and row.get("code")}
             raw, research_trace, user_input = chat_with_research(
                 client, WAKEUP_SYSTEM, payload, canonical_json,
-                set(candidate_codes) | set(held_map),
-                lambda code, period, limit: build_history(
-                    conn, code, period, limit, as_of=today))
+                research_codes,
+                lambda code, period, limit: _research_data(
+                    conn, code, period, limit, today),
+                allowed_periods=ALL_PERIODS)
         except (AIError, ValueError, OSError) as exc:
             return _record_failure(conn, cfg, wakeup_id, job_name, biz_date,
                                    owner, locals().get("payload"), "",
@@ -1075,8 +1189,9 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                     if code not in bars:
                         continue
                     if action["action"] == "buy":
-                        blocked = chinext_buy_block_reason(
-                            code, equity, cfg.chinext_min_assets)
+                        blocked = board_buy_block_reason(
+                            code, equity, cfg.chinext_min_assets,
+                            cfg.star_min_assets)
                         if blocked:
                             rejected.append(f"{code} buy：{blocked}")
                             continue
@@ -1090,6 +1205,7 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                             equity, cash, cfg.max_position_weight,
                             held_value=held_value,
                             chinext_min_assets=cfg.chinext_min_assets,
+                            star_min_assets=cfg.star_min_assets,
                             limit_price=action.get("limit_price"))
                         if plan is None:
                             rejected.append(f"{code} buy：无法生成买入计划")
@@ -1123,7 +1239,9 @@ def run_wakeup(conn: sqlite3.Connection, cfg: Settings, wakeup_id: int,
                     price_source="realtime_snapshot",
                     max_position_weight=cfg.max_position_weight,
                     chinext_min_assets=cfg.chinext_min_assets,
-                    account_total_assets=equity)
+                    star_min_assets=cfg.star_min_assets,
+                    account_total_assets=equity,
+                    unavailable_codes=set(missing))
 
                 error_note = "；".join(rejected)[:2000]
                 next_source = "fallback" if fallback else "wakeup"

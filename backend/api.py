@@ -36,6 +36,27 @@ def _rows(conn, q, params=()) -> list[dict]:
     return [dict(r) for r in conn.execute(q, params)]
 
 
+def _json_value(raw, default=None):
+    """数据库中的 JSON 文本损坏时返回 default，不让只读接口 500。"""
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _json_list(raw) -> list | None:
+    value = _json_value(raw)
+    return value if isinstance(value, list) else None
+
+
+def _clamp_limit(value: int, default: int, maximum: int = 500) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(n, maximum))
+
+
 def _parse_datetime(value: object) -> datetime | None:
     """Parse persisted ISO timestamps and normalize comparisons to aware UTC."""
     if not isinstance(value, str) or not value:
@@ -65,7 +86,13 @@ def _latest_ai_review(conn: sqlite3.Connection) -> dict | None:
         run_at = _parse_datetime(row["run_at"])
         if run_at is not None:
             candidates.append((run_at, row["id"], row))
-    return max(candidates, key=lambda item: (item[0], item[1]))[2] if candidates else None
+    if not candidates:
+        return None
+    latest = dict(max(candidates, key=lambda item: (item[0], item[1]))[2])
+    # 列表页只需要决策摘要；完整输入与哈希不通过网络返回，避免页面载荷膨胀。
+    for key in ("input_json", "input_sha256", "output_sha256"):
+        latest.pop(key, None)
+    return latest
 
 
 @router.get("/health")
@@ -157,12 +184,13 @@ def picks(date: str | None = None):
         attempt = conn.execute(
             "SELECT attempt_no FROM decision_attempts WHERE run_date=? "
             "ORDER BY attempt_no DESC LIMIT 1", (date,)).fetchone()
+        candidates = _json_list(screen["candidates"]) if screen else None
         return {
             "date": date, "picks": ps,
             "decision": dict(dec) if dec else None,
-            "market_env": json.loads(screen["market_env"]) if screen else None,
+            "market_env": _json_value(screen["market_env"]) if screen else None,
             "rule_version": screen["rule_version"] if screen else None,
-            "candidate_count": len(json.loads(screen["candidates"])) if screen else 0,
+            "candidate_count": len(candidates) if candidates is not None else None,
             "attempt_no": attempt["attempt_no"] if attempt else None,
         }
     finally:
@@ -187,8 +215,9 @@ def account():
             name = conn.execute("SELECT name,industry FROM stocks WHERE code=?",
                                 (code,)).fetchone()
             cost = lot["cost"]
-            mv = lot["shares"] * (price if price is not None else cost / lot["shares"])
-            unrealized_pnl = round(mv - cost, 2)
+            priced = price is not None
+            mv = lot["shares"] * price if priced else None
+            unrealized_pnl = round(mv - cost, 2) if priced else None
             advice = conn.execute(
                 "SELECT decision_date,action,reason,ref_price FROM position_decisions "
                 "WHERE code=? ORDER BY decision_date DESC, id DESC LIMIT 1",
@@ -206,10 +235,13 @@ def account():
                 "cost_amount": cost,
                 "latest_price": price, "price_date": price_date,
                 "price_source": price_source, "price_time": price_time,
-                "market_value": round(mv, 2),
+                "valuation_available": priced,
+                "market_value": round(mv, 2) if mv is not None else None,
                 "unrealized_pnl": unrealized_pnl,
-                "unrealized_pct": unrealized_pnl / cost if cost else None,
-                "weight": round(mv / total_assets, 4) if total_assets else 0,
+                "unrealized_pct": (unrealized_pnl / cost
+                                   if priced and cost else None),
+                "weight": (round(mv / total_assets, 4)
+                           if priced and total_assets else None),
                 "last_buy_date": ((last_buy["filled_date"] or last_buy["decision_date"])
                                   if last_buy else None),
                 "last_buy_price": last_buy["filled_price"] if last_buy else None,
@@ -236,7 +268,7 @@ def orders(status: str | None = None, limit: int = 100):
             q += " WHERE status=?"
             params.append(status)
         q += " ORDER BY id DESC LIMIT ?"
-        params.append(limit)
+        params.append(_clamp_limit(limit, 100))
         return {"orders": _rows(conn, q, params)}
     finally:
         conn.close()
@@ -247,7 +279,7 @@ def trades(limit: int = 100):
     conn = _conn()
     try:
         return {"trades": _rows(conn, "SELECT * FROM trades ORDER BY id DESC LIMIT ?",
-                                (limit,))}
+                                (_clamp_limit(limit, 100),))}
     finally:
         conn.close()
 
@@ -262,7 +294,7 @@ def wakeups(limit: int = 50):
             "SELECT id,scheduled_at,status,source,reason,last_error,created_at,"
             "completed_at FROM ai_wakeups "
             "WHERE status IN ('pending','running') "
-            "ORDER BY scheduled_at ASC, id ASC LIMIT ?", (limit,))
+            "ORDER BY scheduled_at ASC, id ASC LIMIT ?", (_clamp_limit(limit, 50),))
         for w in ws:
             run = conn.execute(
                 "SELECT id,run_at,status,error,next_review_at FROM ai_review_runs "
@@ -303,7 +335,7 @@ def history(limit: int = 60):
     conn = _conn()
     try:
         decisions = _rows(conn, "SELECT run_date,model,ai_status,market_comment,created_at "
-                                "FROM daily_decisions ORDER BY run_date DESC LIMIT ?", (limit,))
+                                "FROM daily_decisions ORDER BY run_date DESC LIMIT ?", (_clamp_limit(limit, 60),))
         for d in decisions:
             d["pick_count"] = conn.execute(
                 "SELECT COUNT(*) n FROM picks WHERE run_date=?", (d["run_date"],)).fetchone()["n"]
@@ -327,7 +359,8 @@ def suggestions(limit: int = 100):
     conn = _conn()
     try:
         return {"suggestions": _rows(
-            conn, "SELECT * FROM suggestions ORDER BY id DESC LIMIT ?", (limit,))}
+            conn, "SELECT * FROM suggestions ORDER BY id DESC LIMIT ?",
+            (_clamp_limit(limit, 100),))}
     finally:
         conn.close()
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sqlite3
 
 from .config import settings
 from .db import connect, init_db
@@ -115,6 +116,22 @@ def cmd_info(args) -> None:
         conn.close()
 
 
+def cmd_gaps(args) -> None:
+    """只读审计：最近 N 个交易日的日线缺口，不自动回填。"""
+    from .data_sources.gap_audit import audit_bar_gaps
+    try:
+        conn = sqlite3.connect(settings.db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            conn.row_factory = sqlite3.Row
+            result = audit_bar_gaps(
+                conn, days=args.days, end=args.end, max_codes=args.limit)
+        finally:
+            conn.close()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    except (ValueError, sqlite3.Error) as e:
+        raise SystemExit(str(e))
+
+
 def cmd_serve(args) -> None:
     import uvicorn
     uvicorn.run("backend.main:app", host=args.host, port=args.port, reload=False)
@@ -140,6 +157,11 @@ def main() -> None:
     inf = sub.add_parser("info")
     inf.add_argument("--force", action="store_true", help="强制刷新已有行业")
     inf.set_defaults(fn=cmd_info)
+    gp = sub.add_parser("gaps")
+    gp.add_argument("--days", type=int, default=60, help="最近多少个交易日，1-500")
+    gp.add_argument("--end", default=None, help="YYYY-MM-DD，默认数据库最新日线日")
+    gp.add_argument("--limit", type=int, default=50, help="最多输出多少只股票明细")
+    gp.set_defaults(fn=cmd_gaps)
     sv = sub.add_parser("serve")
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8000)

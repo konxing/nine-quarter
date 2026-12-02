@@ -48,6 +48,8 @@ class Settings:
     order_expire_days: int = field(default_factory=lambda: _i("ORDER_EXPIRE_DAYS", 3))
     chinext_min_assets: float = field(
         default_factory=lambda: _f("CHINEXT_MIN_ASSETS", 500000))
+    star_min_assets: float = field(
+        default_factory=lambda: _f("STAR_MIN_ASSETS", 500000))
     order_poll_min_seconds: float = field(
         default_factory=lambda: _f("ORDER_POLL_MIN_SECONDS", 2))
     order_poll_max_seconds: float = field(

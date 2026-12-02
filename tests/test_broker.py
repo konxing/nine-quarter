@@ -53,6 +53,20 @@ class TestNoLookahead:
         assert b == a
         assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 1
 
+    def test_new_order_allowed_after_cancelled_or_expired(self, conn):
+        """撤单/过期后同一决策日同方向应允许重新下单，不能被旧单 id 吞掉。"""
+        first = _order(conn)
+        conn.execute("UPDATE orders SET status='cancelled' WHERE id=?", (first,))
+        conn.commit()
+        second = _order(conn)
+        assert second != first
+
+        conn.execute("UPDATE orders SET status='expired' WHERE id=?", (second,))
+        conn.commit()
+        third = _order(conn)
+        assert third not in (first, second)
+        assert conn.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"] == 3
+
     def test_new_order_allowed_after_previous_filled(self, conn):
         a = _order(conn, decision="2026-11-09")
         conn.execute("UPDATE orders SET status='filled' WHERE id=?", (a,))
@@ -135,6 +149,22 @@ class TestChiNextPermission:
         assert _status(conn, oid) == "filled"
 
 
+class TestBoardPermission:
+    def test_pending_star_buy_cancelled_below_threshold(self, conn):
+        oid = _order(conn, code="sh.688981")
+        events = process_pending_orders(
+            conn, "2026-11-10", {"sh.688981": _bar()})
+        assert _status(conn, oid) == "cancelled"
+        assert "科创板" in events[0]["reason"]
+
+    def test_pending_star_buy_fills_at_threshold(self, conn):
+        conn.execute("UPDATE account SET cash=500000 WHERE id=1")
+        conn.commit()
+        oid = _order(conn, code="sh.688981")
+        process_pending_orders(conn, "2026-11-10", {"sh.688981": _bar()})
+        assert _status(conn, oid) == "filled"
+
+
 class TestBuyFill:
     def test_next_day_fills_at_open(self, conn):
         oid = _order(conn)
@@ -210,7 +240,36 @@ class TestSellFill:
         process_pending_orders(conn, "2026-11-10", {"sh.600000": _bar()})
         assert _status(conn, oid) == "pending"
 
+    def test_partial_t1_does_not_mark_full_order_filled(self, conn):
+        record_buy(conn, "sh.600000", "2026-11-06", 1000, 10.0,
+                   trade_costs(10000, "buy"))
+        record_buy(conn, "sh.600000", "2026-11-10", 1000, 10.0,
+                   trade_costs(10000, "buy"))
+        conn.commit()
+        oid = create_order(
+            conn, "2026-11-10", "sh.600000", "测试股", "sell", 0.0, 2000,
+            10.0, "全部卖出", decision_at="2026-11-10T09:00:00+08:00")
+        bar = _bar(open=10.5)
+        bar["trade_at"] = "2026-11-10T10:00:00+08:00"
+        process_pending_orders(conn, "2026-11-10", {"sh.600000": bar})
+        assert _status(conn, oid) == "pending"
+        assert conn.execute(
+            "SELECT COUNT(*) n FROM trades").fetchone()["n"] == 0
+        assert conn.execute(
+            "SELECT SUM(shares) n FROM position_lots").fetchone()["n"] == 2000
+
 class TestRetryIntegrity:
+    def test_unavailable_quote_does_not_consume_wait_day(self, conn):
+        oid = _order(conn)
+        for day in ("2026-11-10", "2026-11-11", "2026-11-12"):
+            events = process_pending_orders(
+                conn, day, {}, expire_days=1,
+                unavailable_codes={"sh.600000"})
+            assert events[0]["action"] == "pending"
+        row = conn.execute(
+            "SELECT status,wait_days FROM orders WHERE id=?", (oid,)).fetchone()
+        assert (row["status"], row["wait_days"]) == ("pending", 0)
+
     def test_failed_attempt_only_once_per_trading_date(self, conn):
         oid = _order(conn)
         for _ in range(4):

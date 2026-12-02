@@ -52,7 +52,7 @@ def cfg(tmp_path):
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     """默认禁止真实实时行情：未显式替换时返回 None。"""
-    monkeypatch.setattr(akshare_source, "fetch_realtime", lambda code: None)
+    monkeypatch.setattr(pipeline, "capture_quotes", lambda codes: {})
 
 
 def seed_ai_priority(conn, codes, run_id_status="ok", audit_codes=None):
@@ -126,9 +126,10 @@ class TestMorningOrderThenInfo:
         order_id = create_order(conn, "2026-11-09", "sh.600000", "浦发", "buy",
                                 0.1, 1000, 10.0, "测试")
         monkeypatch.setattr(
-            akshare_source, "fetch_realtime",
-            lambda code: {"latest": 10.2, "open": 10.0, "preclose": 10.0,
-                          "high": 10.3, "low": 9.9})
+            pipeline, "capture_quotes",
+            lambda codes: {code: {"latest": 10.2, "open": 10.0, "preclose": 10.0,
+                                  "high": 10.3, "low": 9.9,
+                                  "volume": 1_000_000} for code in codes})
 
         def broken_info(*a, **k):
             raise RuntimeError("批量快照超时")

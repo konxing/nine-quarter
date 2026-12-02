@@ -6,7 +6,9 @@ import { getStatus, type StatusResponse } from "@/lib/api";
 const BUILD_VERSION = process.env.NEXT_PUBLIC_APP_VERSION || "";
 
 function jobView(status: StatusResponse | null) {
-  const job = status?.jobs[0];
+  const jobs = status?.jobs ?? [];
+  // AI 唤醒的 skipped 不代表每日流程完成，主状态优先展示 daily/morning。
+  const job = jobs.find((j) => !j.job_name.startsWith("ai-wakeup:")) ?? jobs[0];
   if (!job) return { text: "暂无任务", tone: "muted" };
   if (job.status === "running") {
     return { text: `${job.biz_date} 任务运行中`, tone: "running" };
@@ -17,7 +19,13 @@ function jobView(status: StatusResponse | null) {
   if (job.status === "data_not_ready") {
     return { text: `${job.biz_date} 数据未就绪`, tone: "waiting" };
   }
-  return { text: `${job.biz_date} 最近任务成功`, tone: "ok" };
+  if (job.status === "success") {
+    return { text: `${job.biz_date} 最近任务成功`, tone: "ok" };
+  }
+  if (job.status === "skipped") {
+    return { text: `${job.biz_date} 任务已跳过`, tone: "muted" };
+  }
+  return { text: `${job.biz_date} 状态未知（${job.status}）`, tone: "muted" };
 }
 
 export default function StatusBar() {

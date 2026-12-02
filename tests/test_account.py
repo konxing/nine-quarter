@@ -97,6 +97,18 @@ class TestMarkToMarket:
         assert snap["cum_return"] == pytest.approx(snap["total_assets"] / 100000 - 1)
         assert snap["max_drawdown"] == 0.0
 
+    def test_missing_price_uses_latest_close_not_cost(self, conn):
+        record_buy(conn, "sh.600000", "2026-11-06", 1000, 10.0,
+                   trade_costs(10000, "buy"))
+        conn.execute(
+            "INSERT INTO daily_bars(code,date,open,high,low,close,preclose,"
+            "volume,amount) VALUES ('sh.600000','2026-11-09',8,8,8,8,8,1,8)")
+        conn.commit()
+        snap = mark_to_market(conn, "2026-11-10", {})
+        assert snap["market_value"] == 8000
+        cost = get_positions(conn)["sh.600000"]["cost_amount"]
+        assert snap["unrealized_pnl"] == pytest.approx(8000 - cost, abs=0.01)
+
     def test_drawdown_after_drop(self, conn):
         mark_to_market(conn, "2026-11-06", {})  # 空仓 peak=100000
         record_buy(conn, "sh.600000", "2026-11-06", 5000, 10.0, trade_costs(50000, "buy"))

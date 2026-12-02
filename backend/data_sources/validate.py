@@ -96,7 +96,7 @@ def check_coverage(
     have = conn.execute(
         "SELECT COUNT(DISTINCT b.code) AS n FROM daily_bars b "
         "JOIN stocks s ON s.code=b.code "
-        "WHERE b.date=? AND s.type='1' AND s.status='1'",
+        "WHERE b.date=? AND b.close IS NOT NULL AND s.type='1' AND s.status='1'",
         (date,),
     ).fetchone()["n"]
     cov = have / active

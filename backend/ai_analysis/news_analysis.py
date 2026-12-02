@@ -9,6 +9,17 @@ _SENTIMENTS = {"positive", "negative", "neutral"}
 _HORIZONS = {"short", "medium_long", ""}
 
 
+def _as_bool(value, default: bool = True) -> bool:
+    """AI 可能把布尔值写成字符串；``bool("false")`` 不能当成真。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "false", "0", "no", "n")
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
 def analyze_news_batch(client, items: list[dict],
                        relevant_codes: list[str]) -> dict[int, dict]:
     """返回 {news_id: 分类结果}。白名单过滤受影响代码，非法值归一化。"""
@@ -26,6 +37,7 @@ def analyze_news_batch(client, items: list[dict],
     if not isinstance(raw, list):
         raise ValueError("新闻分析输出不是数组")
     whitelist = set(relevant_codes)
+    batch_ids = {it["id"] for it in items if isinstance(it.get("id"), int)}
     out: dict[int, dict] = {}
     for r in raw:
         if not isinstance(r, dict) or "id" not in r:
@@ -33,6 +45,9 @@ def analyze_news_batch(client, items: list[dict],
         try:
             nid = int(r["id"])
         except (TypeError, ValueError):
+            continue
+        if nid not in batch_ids:
+            # AI 不得借返回任意 id 覆盖本批之外的新闻。
             continue
         sentiment = r.get("sentiment", "neutral")
         if sentiment not in _SENTIMENTS:
@@ -44,7 +59,7 @@ def analyze_news_batch(client, items: list[dict],
         codes = [c for c in codes if c in whitelist]
         out[nid] = {
             "sentiment": sentiment, "horizon": horizon, "affected_codes": codes,
-            "verified": bool(r.get("verified", True)),
-            "relevant": bool(r.get("relevant", True)),
+            "verified": _as_bool(r.get("verified"), True),
+            "relevant": _as_bool(r.get("relevant"), True),
         }
     return out

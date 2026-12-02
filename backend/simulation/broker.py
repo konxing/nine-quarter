@@ -15,8 +15,9 @@ from ..db import transaction
 from .account import eligible_shares, get_account, get_positions, record_buy, record_sell
 from .rules import (
     CHINEXT_MIN_ASSETS_DEFAULT,
+    STAR_MIN_ASSETS_DEFAULT,
     _code_num,
-    chinext_buy_block_reason,
+    board_buy_block_reason,
     fill_check_buy,
     fill_check_sell,
     round_buy_shares,
@@ -36,6 +37,7 @@ def create_order(conn: sqlite3.Connection, decision_date: str, code: str,
     # 幂等：同一决策日、同一股票、同一方向只允许一张订单。
     existing = conn.execute(
         "SELECT id FROM orders WHERE decision_date=? AND code=? AND side=? "
+        "AND status IN ('pending','processing','filled') "
         "ORDER BY id LIMIT 1", (decision_date, code, side)).fetchone()
     if existing is not None:
         return existing["id"]
@@ -276,8 +278,10 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                            price_source: str = "daily_open",
                            max_position_weight: float = 1.0,
                            chinext_min_assets: float = CHINEXT_MIN_ASSETS_DEFAULT,
+                           star_min_assets: float = STAR_MIN_ASSETS_DEFAULT,
                            account_total_assets: float | None = None,
-                           ignore_missing_bars: bool = False) -> list[dict]:
+                           ignore_missing_bars: bool = False,
+                           unavailable_codes: set[str] | None = None) -> list[dict]:
     """逐单原子处理 pending 订单，bars 必须是撮合日真实可得行情。"""
     cost_kwargs = cost_kwargs or {}
     order_ids = [r["id"] for r in conn.execute(
@@ -305,6 +309,15 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
                 continue
 
             if bar is None:
+                if code in (unavailable_codes or set()):
+                    # 抓不到行情是取数失败，不是停牌；不消耗等待日。
+                    conn.execute(
+                        "UPDATE orders SET status='pending', "
+                        "updated_at=datetime('now') WHERE id=? AND status='processing'",
+                        (order_id,))
+                    events.append(dict(order_id=order_id, code=code,
+                                       action="pending", reason="行情不可用（不计等待日）"))
+                    continue
                 if ignore_missing_bars:
                     conn.execute(
                         "UPDATE orders SET status='pending', "
@@ -321,9 +334,9 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
             stored_trade_at = _reliable_trade_at(
                 bar.get("trade_at"), o["decision_at"], trade_date)
             if o["side"] == "buy":
-                blocked = chinext_buy_block_reason(
+                blocked = board_buy_block_reason(
                     code, _total_assets_for_permission(conn, account_total_assets),
-                    chinext_min_assets)
+                    chinext_min_assets, star_min_assets)
                 if blocked:
                     original = o["reason"] or ""
                     reason = f"系统拦截：{blocked}" + (f"；原计划：{original}" if original else "")
@@ -375,10 +388,13 @@ def process_pending_orders(conn: sqlite3.Connection, trade_date: str,
 
             # 卖出路径。
             elig = eligible_shares(conn, code, trade_date)
-            if elig <= 0:
-                action = _wait_or_expire(conn, o, expire_days, trade_date, "T+1 可卖不足")
+            if elig <= 0 or elig < o["planned_shares"]:
+                # 不把“部分可卖”记成整单成交；等 T+1 解锁后按计划数量一次卖出。
+                reason = (f"可卖不足：计划 {o['planned_shares']} 股，"
+                          f"当前可卖 {elig} 股")
+                action = _wait_or_expire(conn, o, expire_days, trade_date, reason)
                 events.append(dict(order_id=order_id, code=code, action=action,
-                                   reason="T+1 可卖不足"))
+                                   reason=reason))
                 continue
             ok, price, reason = fill_check_sell(code, bar, is_st)
             if not ok:
