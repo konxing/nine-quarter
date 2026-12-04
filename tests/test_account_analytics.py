@@ -397,6 +397,28 @@ def test_account_live_valuation_replaces_same_day_stale_snapshot(client):
     assert data["positions"][0]["weight"] == pytest.approx(11000 / 101000, abs=1e-4)
 
 
+def test_account_summary_tracks_latest_price_changes(client):
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO account_daily(date,cash,market_value,total_assets,unrealized_pnl,"
+            "realized_pnl,cum_return,peak_assets,max_drawdown) "
+            "VALUES ('2026-11-10',90000,10000,100000,0,0,0,100000,0)")
+        conn.commit()
+    finally:
+        conn.close()
+    seed_current_price(client, price=11.0, date="2026-11-10")
+    first = client.get("/api/account").json()["snapshots"][0]
+    assert first["total_assets"] == 101000
+
+    seed_current_price(client, price=12.0, date="2026-11-10")
+    second = client.get("/api/account").json()["snapshots"][0]
+
+    assert second["total_assets"] == 102000
+    assert second["unrealized_pnl"] == 2000
+    assert second["cum_return"] == pytest.approx(0.02)
+
+
 def test_account_preserves_existing_response_and_descending_snapshots(client):
     conn = connect(settings.db_path)
     try:

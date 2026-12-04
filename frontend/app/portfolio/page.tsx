@@ -1020,9 +1020,9 @@ function WakeupScheduleCard({ wakeups }: { wakeups: AIWakeupSchedule[] }) {
               </tr>
             </thead>
             <tbody>
-              {active.map((w) => (
+              {active.map((w, index) => (
                 <tr key={w.id}>
-                  <td>{w.id}</td>
+                  <td>{index + 1}</td>
                   <td>{formatBeijingTime(w.scheduled_at)}</td>
                   <td>
                     <span className={`badge ${wakeupBadgeClass(w.status)}`}>
