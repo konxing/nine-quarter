@@ -113,12 +113,24 @@ class TestScrollablePanels:
     def test_scrollbar_toggles_with_content_height(self, app, monkeypatch):
         monkeypatch.setattr(app._left_canvas, "bbox", lambda *a: (0, 0, 400, 800))
         monkeypatch.setattr(app._left_canvas, "winfo_height", lambda: 300)
+        monkeypatch.setattr(app._left_canvas, "winfo_width", lambda: 400)
         app._sync_left_scroll()
         assert app._left_scroll.winfo_manager() == "grid"
 
         monkeypatch.setattr(app._left_canvas, "bbox", lambda *a: (0, 0, 400, 200))
         app._sync_left_scroll()
         assert app._left_scroll.winfo_manager() == ""
+
+    def test_horizontal_scrollbar_appears_when_content_is_wider(self, app, monkeypatch):
+        monkeypatch.setattr(app._left_canvas, "bbox", lambda *a: (0, 0, 700, 200))
+        monkeypatch.setattr(app._left_canvas, "winfo_height", lambda: 300)
+        monkeypatch.setattr(app._left_canvas, "winfo_width", lambda: 400)
+        app._sync_left_scroll()
+        assert app._left_hscroll.winfo_manager() == "grid"
+
+        monkeypatch.setattr(app._left_canvas, "bbox", lambda *a: (0, 0, 400, 200))
+        app._sync_left_scroll()
+        assert app._left_hscroll.winfo_manager() == ""
 
     def test_all_left_panel_children_receive_wheel_binding(self, app, tmp_path):
         app._apply_status(_status(tmp_path), initial=True)
@@ -128,6 +140,23 @@ class TestScrollablePanels:
             assert card.bind("<MouseWheel>")
             for child in card.winfo_children():
                 assert child.bind("<MouseWheel>")
+
+
+class TestConsoleLayout:
+    def test_console_actions_use_two_columns(self, app, tmp_path):
+        app._apply_status(_status(tmp_path), initial=True)
+        app.update()
+        buttons = app._actions_grid.winfo_children()
+        assert len(buttons) == 10
+        assert all(button.winfo_manager() == "grid" for button in buttons)
+        assert {int(button.grid_info()["column"]) for button in buttons} == {0, 1}
+
+    def test_console_actions_fit_high_dpi_left_panel(self, app, tmp_path):
+        app.tk.call("tk", "scaling", 2.0)
+        app._apply_status(_status(tmp_path), initial=True)
+        app.update_idletasks()
+        # 左栏在 1040 宽窗口下约 446px，减去滚动条仍需容纳全部按钮。
+        assert app.panel.winfo_reqwidth() <= 430
 
 
 class TestWizard:

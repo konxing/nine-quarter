@@ -277,5 +277,5 @@ def test_release_version_and_schema_version_interfaces():
     from backend.version import APP_VERSION, app_version
 
     assert SCHEMA_VERSION == 7
-    assert APP_VERSION == "3.1.0"
-    assert app_version() == "3.1.0"
+    assert APP_VERSION == "3.1.1"
+    assert app_version() == "3.1.1"

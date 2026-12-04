@@ -268,6 +268,6 @@ def test_frontend_release_metadata_matches_v3_1():
     root = Path(__file__).resolve().parent.parent
     package = json.loads((root / "frontend" / "package.json").read_text(encoding="utf-8"))
     lock = json.loads((root / "frontend" / "package-lock.json").read_text(encoding="utf-8"))
-    assert package["version"] == "3.1.0"
-    assert lock["version"] == "3.1.0"
-    assert lock["packages"][""]["version"] == "3.1.0"
+    assert package["version"] == "3.1.1"
+    assert lock["version"] == "3.1.1"
+    assert lock["packages"][""]["version"] == "3.1.1"

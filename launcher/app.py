@@ -34,8 +34,7 @@ class App(tk.Tk):
         super().__init__()
         self.root_dir = Path(root_dir)
         self.title("nine-quarter 启动器")
-        self.geometry("1040x680")
-        self.minsize(940, 620)
+        self.minsize(860, 560)
         self.configure(bg=BG)
         self._background = AnimatedBackground(self, takefocus=False)
         self._background.place(x=0, y=0, relwidth=1, relheight=1)
@@ -49,6 +48,7 @@ class App(tk.Tk):
         self._status: core.Status | None = None
         self._step = 0
         self._build()
+        self._fit_window()
         self.after(80, self._pump)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.refresh_status(initial=True)
@@ -63,33 +63,44 @@ class App(tk.Tk):
         return tk.Label(parent, text=text, bg=parent["bg"], fg=color,
                         font=(FONT, size, "bold" if bold else "normal"), **kw)
 
-    def _button(self, parent, text, command, primary=False, width=16):
-        b = tk.Button(parent, text=text, command=command, width=width,
-                      bg=ACCENT if primary else CARD_ALT,
-                      fg="#ffffff" if primary else TEXT,
-                      activebackground="#2f6fd0" if primary else LINE,
-                      activeforeground="#ffffff", relief="flat", bd=0,
-                      font=(FONT, 10), padx=12, pady=7, cursor="hand2",
-                      disabledforeground=SUB)
-        return b
+    def _button(self, parent, text, command, primary=False, width=None):
+        options = dict(
+            text=text, command=command, bg=ACCENT if primary else CARD_ALT,
+            fg="#ffffff" if primary else TEXT,
+            activebackground="#2f6fd0" if primary else LINE,
+            activeforeground="#ffffff", relief="flat", bd=0,
+            font=(FONT, 10), padx=12, pady=7, cursor="hand2",
+            disabledforeground=SUB)
+        if width is not None:
+            options["width"] = width
+        return tk.Button(parent, **options)
 
     def _fit_left_panel(self, event):
-        self._left_canvas.itemconfigure(self._left_window, width=event.width)
+        # 高 DPI 下内容可能比可视宽度更宽；保留内容宽度并允许横向滚动，
+        # 避免按钮被直接裁掉。
+        width = max(event.width, self.panel.winfo_reqwidth())
+        self._left_canvas.itemconfigure(self._left_window, width=width)
         self._sync_left_scroll()
 
     def _sync_left_scroll(self, _event=None):
-        """内容超出可视高度时显示滚动条，否则隐藏，避免空滚动条占位。"""
+        """内容超出可视高度/宽度时显示滚动条，否则隐藏。"""
         try:
             bbox = self._left_canvas.bbox("all")
             if not bbox:
                 return
             self._left_canvas.configure(scrollregion=bbox)
-            need = bbox[3] > self._left_canvas.winfo_height() + 1
-            shown = bool(self._left_scroll.winfo_manager())
-            if need and not shown:
+            need_v = bbox[3] > self._left_canvas.winfo_height() + 1
+            need_h = bbox[2] > self._left_canvas.winfo_width() + 1
+            shown_v = bool(self._left_scroll.winfo_manager())
+            shown_h = bool(self._left_hscroll.winfo_manager())
+            if need_v and not shown_v:
                 self._left_scroll.grid(row=0, column=1, sticky="ns")
-            elif not need and shown:
+            elif not need_v and shown_v:
                 self._left_scroll.grid_remove()
+            if need_h and not shown_h:
+                self._left_hscroll.grid(row=1, column=0, columnspan=2, sticky="ew")
+            elif not need_h and shown_h:
+                self._left_hscroll.grid_remove()
         except tk.TclError:
             pass
 
@@ -143,7 +154,12 @@ class App(tk.Tk):
             self.left, orient="vertical", command=self._left_canvas.yview,
             width=10, bg=CARD_ALT, troughcolor=BG, activebackground=ACCENT,
             highlightthickness=0, bd=0, relief="flat")
-        self._left_canvas.configure(yscrollcommand=self._left_scroll.set)
+        self._left_hscroll = tk.Scrollbar(
+            self.left, orient="horizontal", command=self._left_canvas.xview,
+            width=10, bg=CARD_ALT, troughcolor=BG, activebackground=ACCENT,
+            highlightthickness=0, bd=0, relief="flat")
+        self._left_canvas.configure(yscrollcommand=self._left_scroll.set,
+                                    xscrollcommand=self._left_hscroll.set)
         self._left_canvas.grid(row=0, column=0, sticky="nsew")
         self._left_scroll.grid(row=0, column=1, sticky="ns")
         self.panel = tk.Frame(self._left_canvas, bg=BG)
@@ -182,6 +198,19 @@ class App(tk.Tk):
         self._label(foot, "后端 8000 · 前端 3100 · 关闭窗口时会询问是否停止服务",
                     size=9, color=SUB).pack(side="left")
         self._button(foot, "刷新状态", self.refresh_status, width=10).pack(side="right")
+
+    def _fit_window(self):
+        """按当前 DPI 下的实际内容宽度开窗，避免高缩放下右侧控件被截掉。"""
+        self.update_idletasks()
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        width = max(1040, self.winfo_reqwidth() + 24)
+        height = max(700, self.winfo_reqheight() + 24)
+        width = max(860, min(width, screen_w - 80))
+        height = max(560, min(height, screen_h - 100))
+        x = max(0, (screen_w - width) // 2)
+        y = max(0, (screen_h - height) // 2)
+        self.geometry(f"{width}x{height}+{x}+{y}")
 
     # ---------- 日志 ----------
 
@@ -398,24 +427,28 @@ class App(tk.Tk):
         ab = tk.Frame(actions, bg=CARD)
         ab.pack(fill="x", padx=16, pady=14)
         self._label(ab, "操作", size=13, bold=True).pack(anchor="w", pady=(0, 10))
-        row1 = tk.Frame(ab, bg=CARD)
-        row1.pack(fill="x")
-        self._button(row1, "启动服务", self._start_all, primary=True).pack(side="left")
-        self._button(row1, "停止服务", self._stop_all, width=12).pack(side="left", padx=8)
-        row2 = tk.Frame(ab, bg=CARD)
-        row2.pack(fill="x", pady=(10, 0))
-        self._button(row2, "打开页面", self._open_page, width=12).pack(side="left")
-        self._button(row2, "AI 设置", self._open_settings, width=12).pack(side="left", padx=8)
-        row3 = tk.Frame(ab, bg=CARD)
-        row3.pack(fill="x", pady=(10, 0))
-        self._button(row3, "盘中快照执行", self._task_intraday, width=14).pack(side="left")
-        self._button(row3, "盘后完整流程", self._task_daily, width=14).pack(side="left", padx=8)
-        self._button(row3, "中止任务", self._request_stop, width=10).pack(side="left", padx=8)
-        row4 = tk.Frame(ab, bg=CARD)
-        row4.pack(fill="x", pady=(10, 0))
-        self._button(row4, "重跑首次引导", lambda: self._goto_wizard(), width=18).pack(side="left")
-        self._button(row4, "补充行业/市值", self._task_info, width=14).pack(side="left", padx=8)
-        self._button(row4, "数据缺口审计", self._task_gaps, width=14).pack(side="left")
+        grid = tk.Frame(ab, bg=CARD)
+        grid.pack(fill="x")
+        self._actions_grid = grid
+        grid.grid_columnconfigure(0, weight=1, uniform="actions")
+        grid.grid_columnconfigure(1, weight=1, uniform="actions")
+        buttons = [
+            ("启动服务", self._start_all, True),
+            ("停止服务", self._stop_all, False),
+            ("打开页面", self._open_page, False),
+            ("AI 设置", self._open_settings, False),
+            ("盘中快照执行", self._task_intraday, False),
+            ("盘后完整流程", self._task_daily, False),
+            ("中止任务", self._request_stop, False),
+            ("重跑首次引导", lambda: self._goto_wizard(), False),
+            ("补充行业/市值", self._task_info, False),
+            ("数据缺口审计", self._task_gaps, False),
+        ]
+        for index, (text, command, primary) in enumerate(buttons):
+            button = self._button(grid, text, command, primary=primary)
+            button.grid(row=index // 2, column=index % 2, sticky="ew",
+                        padx=(0, 6) if index % 2 == 0 else (6, 0),
+                        pady=(0, 8))
 
     def _goto_wizard(self):
         self._step = 0

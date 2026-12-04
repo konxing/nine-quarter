@@ -69,13 +69,13 @@ class TestAPI:
         assert response.status_code == 200
         data = response.json()
         assert data["name"] == "nine-quarter"
-        assert data["version"] == "3.1.0"
+        assert data["version"] == "3.1.1"
         assert data["schema_version"] == 7
         assert data["database"] == "ok"
         assert data["latest_bar_date"] == "2026-11-09"
         assert data["active_job"] is None
         assert data["ready"] is True
-        assert app.version == "3.1.0"
+        assert app.version == "3.1.1"
 
     def test_health_reports_active_lease(self, client):
         from datetime import datetime, timedelta, timezone
@@ -105,7 +105,7 @@ class TestAPI:
         conn.close()
 
         data = client.get("/api/status").json()
-        assert data["version"] == "3.1.0"
+        assert data["version"] == "3.1.1"
         assert data["schema_version"] == 7
         assert data["missing_decision_dates"] == ["2026-11-10"]
 
