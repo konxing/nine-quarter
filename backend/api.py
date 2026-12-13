@@ -96,6 +96,23 @@ def _latest_ai_review(conn: sqlite3.Connection) -> dict | None:
     return latest
 
 
+
+def _price_is_stale(price_date: str | None, price_time: str | None,
+                    price_source: str | None) -> bool:
+    """区分非当日价格和交易时段内超过三分钟未更新的报价。"""
+    now = datetime.now(ZoneInfo(settings.timezone))
+    today = now.date().isoformat()
+    if not price_date:
+        return True
+    if price_date != today:
+        return True
+    if price_source == "realtime_snapshot":
+        from .simulation.polling import is_trading_session
+        if is_trading_session(now):
+            observed_at = _parse_datetime(price_time)
+            return observed_at is None or (now - observed_at).total_seconds() > 180
+    return False
+
 def _live_snapshot(account, positions: list[dict],
                    snapshots: list[dict]) -> dict | None:
     """按同一次查询读到的现金、持仓、价格重算资产，不以旧快照充当当前资产。
@@ -157,7 +174,7 @@ def _live_snapshot(account, positions: list[dict],
         "max_drawdown": round(max(prev_mdd, drawdown), 6),
         "is_live": True, "price_source": price_source,
         "valuation_price_date": oldest_price_date or None,
-        "valuation_stale": bool(oldest_price_date and oldest_price_date < today),
+        "valuation_stale": any(bool(p.get("price_stale")) for p in positions),
     }
 
 
@@ -317,8 +334,7 @@ def account():
                 "shares": lot["shares"], "avg_cost": round(cost / lot["shares"], 3),
                 "cost_amount": cost,
                 "latest_price": price, "price_date": price_date,
-                "price_stale": bool(price_date and price_date <
-                                    datetime.now(ZoneInfo(settings.timezone)).date().isoformat()),
+                "price_stale": _price_is_stale(price_date, price_time, price_source),
                 "quote_provider": provider_row["source"] if provider_row else None,
                 "price_source": price_source, "price_time": price_time,
                 "valuation_available": priced,
