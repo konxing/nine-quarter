@@ -8,10 +8,23 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
+import time
 
 from .baostock_source import DataSourceError
 
 log = logging.getLogger("nine-quarter.akshare")
+
+# 东方财富全市场接口要分页抓取，临时封禁时官方建议等待数分钟，
+# 因此共用近期成功的快照，并在异常后统一冷却而不是每只股票重试。
+_EM_BULK_CACHE_SECONDS = 60.0
+_EM_FAILURE_COOLDOWN_SECONDS = 300.0
+_em_lock = threading.Lock()
+_em_frame = None
+_em_frame_until = 0.0
+_em_retry_at = 0.0
+_em_single_retry_at: dict[str, float] = {}
+
 
 
 def _s(v) -> str:
@@ -185,13 +198,24 @@ def fetch_announcements(date_yyyymmdd: str) -> list[dict]:
 
 
 def fetch_realtime(code: str) -> dict | None:
+    """东方财富个股盘口；失败按代码冷却，防止高频轮询反复撞限流。"""
+    global _em_single_retry_at
     import akshare as ak
+
     num = code.split(".")[-1]
+    if time.monotonic() < _em_single_retry_at.get(code, 0.0):
+        return None
     try:
         df = ak.stock_bid_ask_em(symbol=num)
-        return realtime_from_bid_ask(df)
+        quote = realtime_from_bid_ask(df)
+        if quote.get("latest") is None:
+            _em_single_retry_at[code] = time.monotonic() + 60.0
+            return None
+        return quote
     except Exception as e:
-        log.warning("实时盘口获取失败 %s: %s", code, e)
+        _em_single_retry_at[code] = (
+            time.monotonic() + _EM_FAILURE_COOLDOWN_SECONDS)
+        log.warning("实时盘口获取失败 %s（5分钟冷却）: %s", code, e)
         return None
 
 
@@ -224,17 +248,37 @@ def quotes_from_market_snapshot(df, codes) -> dict[str, dict]:
 
 
 def fetch_realtime_bulk(codes) -> dict[str, dict]:
-    """一次全市场快照兜底：单只盘口接口集体失败时使用。"""
+    """东方财富全市场快照：60秒复用缓存，失败后冷却5分钟，避免触发封 IP。"""
     import akshare as ak
+
+    global _em_frame, _em_frame_until, _em_retry_at
     wanted = {c for c in codes if c}
     if not wanted:
         return {}
+    now = time.monotonic()
+    if _em_frame is not None and now < _em_frame_until:
+        return quotes_from_market_snapshot(_em_frame, wanted)
+    if now < _em_retry_at:
+        return {}
+    if not _em_lock.acquire(blocking=False):
+        return {}
     try:
+        now = time.monotonic()
+        if _em_frame is not None and now < _em_frame_until:
+            return quotes_from_market_snapshot(_em_frame, wanted)
+        if now < _em_retry_at:
+            return {}
         df = ak.stock_zh_a_spot_em()
+        _em_frame = df
+        _em_frame_until = time.monotonic() + _EM_BULK_CACHE_SECONDS
+        _em_retry_at = 0.0
         return quotes_from_market_snapshot(df, wanted)
     except Exception as e:
-        log.warning("批量实时行情获取失败: %s", e)
+        _em_retry_at = time.monotonic() + _EM_FAILURE_COOLDOWN_SECONDS
+        log.warning("批量实时行情获取失败（5分钟冷却）: %s", e)
         return {}
+    finally:
+        _em_lock.release()
 
 
 def fetch_market_snapshot() -> list[dict]:
