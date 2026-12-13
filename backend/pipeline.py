@@ -436,7 +436,7 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
         bars: dict[str, dict] = {}
         prices: dict[str, float] = {}
         missing: list[str] = []
-        quote_rows: list[tuple[str, str, float, str]] = []
+        quote_rows: list[tuple[str, str, float, str, str]] = []
         quote_map = capture_quotes(codes)
         captured = now or dt.datetime.now(ZoneInfo("Asia/Shanghai"))
         quote_at = captured.isoformat()
@@ -448,6 +448,7 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
             low = quote.get("low")
             volume = quote.get("volume")
             if (quote.get("available") is False or quote.get("stale")
+                    or quote.get("timestamp_unverified")
                     or latest is None or preclose is None
                     or high is None or low is None or volume is None):
                 missing.append(code)
@@ -460,7 +461,11 @@ def run_intraday(conn: sqlite3.Connection, cfg: Settings,
                 "trade_at": (reported_quote_at(quote) or captured).isoformat(),
             }
             prices[code] = float(latest)
-            quote_rows.append((code, today, float(latest), quote_at))
+            source_at = reported_quote_at(quote)
+            quote_rows.append((
+                code, today, float(latest),
+                source_at.isoformat() if source_at else quote_at,
+                quote.get("source") or "snapshot_capture"))
         cash = get_account(conn)["cash"]
         account_assets = cash + sum(
             pos["shares"] * prices.get(code, pos["avg_cost"])
@@ -535,7 +540,7 @@ def run_order_poll(conn: sqlite3.Connection, cfg: Settings,
     bars: dict[str, dict] = {}
     prices: dict[str, float] = {}
     missing: list[str] = []
-    quote_rows: list[tuple[str, str, float, str]] = []
+    quote_rows: list[tuple[str, str, float, str, str]] = []
     quote_at = now.isoformat()
     for code in codes:
         quote = quotes.get(code) or {}
@@ -546,6 +551,7 @@ def run_order_poll(conn: sqlite3.Connection, cfg: Settings,
         volume = quote.get("volume")
         # 缺任一关键字段或行情非当日，都视为不可成交，不用最新价/假成交量补齐。
         if (quote.get("available") is False or quote.get("stale")
+                    or quote.get("timestamp_unverified")
                 or latest is None or preclose is None
                 or high is None or low is None or volume is None):
             missing.append(code)
@@ -558,7 +564,11 @@ def run_order_poll(conn: sqlite3.Connection, cfg: Settings,
             "trade_at": (reported_quote_at(quote) or now).isoformat(),
         }
         prices[code] = float(latest)
-        quote_rows.append((code, today, float(latest), quote_at))
+        source_at = reported_quote_at(quote)
+        quote_rows.append((
+            code, today, float(latest),
+            source_at.isoformat() if source_at else quote_at,
+            quote.get("source") or "snapshot_capture"))
 
     cash = get_account(conn)["cash"]
     account_assets = cash + sum(
@@ -627,7 +637,7 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
                                           | held_codes))
         bars: dict[str, dict] = {}
         quotes: dict[str, float] = {}
-        quote_rows: list[tuple[str, str, float, str]] = []
+        quote_rows: list[tuple[str, str, float, str, str]] = []
         missing_pending: list[str] = []
         for r in pending:
             code = r["code"]
@@ -638,6 +648,7 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
             low = quote.get("low")
             volume = quote.get("volume")
             if (quote.get("available") is False or quote.get("stale")
+                    or quote.get("timestamp_unverified")
                     or latest is None or preclose is None
                     or high is None or low is None or volume is None):
                 missing_pending.append(code)
@@ -649,16 +660,25 @@ def run_morning(conn: sqlite3.Connection, cfg: Settings,
                 "is_st": _is_st_on(conn, code, today),
             }
             quotes[code] = float(latest)
-            quote_rows.append((code, today, float(latest), quote_at))
+            source_at = reported_quote_at(quote)
+            quote_rows.append((
+                code, today, float(latest),
+                source_at.isoformat() if source_at else quote_at,
+                quote.get("source") or "snapshot_capture"))
         # 持仓也要在开盘后刷新估值，页面不能一直停在昨日收盘。
         for code in sorted(held_codes - set(quotes)):
             quote = quote_map.get(code) or {}
             latest = quote.get("latest")
             if (quote.get("available") is False or quote.get("stale")
+                    or quote.get("timestamp_unverified")
                     or latest is None):
                 continue
             quotes[code] = float(latest)
-            quote_rows.append((code, today, float(latest), quote_at))
+            source_at = reported_quote_at(quote)
+            quote_rows.append((
+                code, today, float(latest),
+                source_at.isoformat() if source_at else quote_at,
+                quote.get("source") or "snapshot_capture"))
         ensure_job_owner(conn, "morning", today, owner)
         cash_now = get_account(conn)["cash"]
         equity_now = cash_now
