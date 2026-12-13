@@ -23,6 +23,13 @@ from backend.simulation.broker import create_order
 from backend.simulation.rules import trade_costs
 from backend.runtime.provenance import canonical_json, sha256_json
 
+@pytest.fixture(autouse=True)
+def prevent_unmocked_tencent_network(monkeypatch):
+    """既有唤醒回归不触网；备用源行为由单独的合成数据测试验证。"""
+    from backend.ai_analysis import wakeup
+    monkeypatch.setattr(wakeup, "fetch_tencent_batch", lambda codes: {})
+
+
 SH = ZoneInfo("Asia/Shanghai")
 NOW = datetime(2026, 11, 30, 10, 0, tzinfo=SH)  # Monday, trading day
 
