@@ -32,6 +32,7 @@ from ..config import Settings
 from ..data_sources.akshare_source import fetch_realtime, fetch_realtime_bulk
 from ..data_sources.calendar import is_trading_day, next_trading_day
 from ..data_sources.sina_source import fetch_realtime_batch, reported_quote_at
+from ..data_sources.tencent_source import fetch_realtime_batch as fetch_tencent_batch
 from ..db import transaction
 from ..migrations import SCHEMA_VERSION
 from ..runtime.jobs import (
@@ -642,46 +643,86 @@ def _pending_orders_map(conn) -> dict[tuple[str, str], dict]:
 
 
 def _capture_quotes(codes: list[str]) -> dict[str, dict]:
-    """批量实时优先，东方财富兜底；来源和时间逐条记录，失败绝不补价。"""
+    """新浪 -> 腾讯 -> 东方财富，分批兜底，不重复抓取已经成功的代码。
+
+    新浪/腾讯返回的报价时间与当前上海日期不符时视为过期，继续换源。
+    东方财富单股/全市场行情没有可信时间戳：保留分析功能但显式标记，
+    不能让资产刷新或同日成交把 HTTP 请求时间伪装成实际行情时间。
+    """
+    wanted = sorted(set(codes))
+    if not wanted:
+        return {}
     quotes: dict[str, dict] = {}
-    missing: list[str] = []
     today = _now().date().isoformat()
     try:
-        batch = fetch_realtime_batch(codes)
+        batch = fetch_realtime_batch(wanted)
     except Exception as exc:
-        log.warning("新浪批量行情异常，转东方财富兜底：%s", exc)
+        log.warning("新浪批量行情异常，转腾讯兜底：%s", exc)
         batch = {}
-    for code in codes:
+
+    missing: list[str] = []
+    for code in wanted:
         normalized = _normalize_quote(batch.get(code))
         if normalized is None:
             quotes[code] = {"available": False}
             missing.append(code)
+            continue
+        entry = dict(normalized, captured_at=_iso(_now()), source="sina_realtime")
+        if entry.get("quote_date") and entry["quote_date"] != today:
+            entry["stale"] = True
+            quotes[code] = entry
+            missing.append(code)
         else:
-            entry = dict(normalized, captured_at=_iso(_now()),
-                         source="sina_realtime")
-            if entry.get("quote_date") and entry["quote_date"] != today:
-                entry["stale"] = True
+            if reported_quote_at(entry) is None:
+                entry["timestamp_unverified"] = True
             quotes[code] = entry
     if not missing:
         return quotes
-    # 新浪批量失败时，用一次东方财富全市场快照兜底。
-    bulk = fetch_realtime_bulk(missing)
-    still_missing: list[str] = []
+
+    try:
+        tencent = fetch_tencent_batch(missing)
+    except Exception as exc:
+        log.warning("腾讯批量行情异常，转东方财富兜底：%s", exc)
+        tencent = {}
+    pending: list[str] = []
     for code in missing:
+        normalized = _normalize_quote(tencent.get(code))
+        if normalized is None or normalized.get("quote_date") != today \
+                or reported_quote_at(normalized) is None:
+            pending.append(code)
+            continue
+        quotes[code] = dict(normalized, captured_at=_iso(_now()),
+                            source="tencent_realtime")
+    # 不能用“不带源时间戳”的东方财富快照去覆盖明确属于前一日的
+    # 新浪报价；否则旧数据会在 AI 审计里伪装成当前行情。
+    pending = [code for code in pending if not quotes.get(code, {}).get("stale")]
+    if not pending:
+        return quotes
+
+    # 一次全市场批量快照，避免每只股票都请求 push2。
+    try:
+        bulk = fetch_realtime_bulk(pending)
+    except Exception as exc:
+        log.warning("东方财富批量行情异常：%s", exc)
+        bulk = {}
+    still_missing: list[str] = []
+    for code in pending:
         normalized = _normalize_quote(bulk.get(code))
         if normalized is None:
             still_missing.append(code)
             continue
         quotes[code] = dict(normalized, captured_at=_iso(_now()),
-                            source="akshare_bulk_snapshot")
-    # 最后才逐只请求，避免正常路径触发东方财富 push2 限流。
-    for code in still_missing:
+                            source="akshare_bulk_snapshot",
+                            timestamp_unverified=True)
+    # 最后才逐只请求，限额保护：只尝试至多 10 只；其余保持 unavailable/stale。
+    for code in still_missing[:10]:
         raw = fetch_realtime(code)
         normalized = _normalize_quote(raw)
         if normalized is None:
             continue
         quotes[code] = dict(normalized, captured_at=_iso(_now()),
-                            source="akshare_realtime")
+                            source="akshare_realtime",
+                            timestamp_unverified=True)
     return quotes
 
 
@@ -845,25 +886,53 @@ def _fetch_execution_bars(conn, codes: list[str], decision_at: dt.datetime,
     try:
         batch = fetch_realtime_batch(codes)
     except Exception as exc:
-        log.warning("执行前批量行情异常，转逐只兜底：%s", exc)
+        log.warning("执行前新浪批量行情异常：%s", exc)
         batch = {}
+
+    # 新浪缺价或数据时点早于 AI 决策时，先尝试独立的腾讯批量接口。
+    # 凡用于同日决策后成交的腾讯报价，必须带真实的、晚于决策的时间戳。
+    needs_tencent = []
+    for code in codes:
+        raw = batch.get(code)
+        observed_at = reported_quote_at(raw) if isinstance(raw, dict) else None
+        if (_bar_from_quote(conn, code, raw, today) is None
+                or observed_at is not None and observed_at <= decision_at):
+            needs_tencent.append(code)
+    try:
+        tencent = fetch_tencent_batch(needs_tencent) if needs_tencent else {}
+    except Exception as exc:
+        log.warning("执行前腾讯批量行情异常：%s", exc)
+        tencent = {}
+
     source_times: dict[str, dt.datetime] = {}
     for code in codes:
         raw = batch.get(code)
         reported_at = reported_quote_at(raw) if isinstance(raw, dict) else None
-        if reported_at is not None and reported_at <= decision_at:
-            missing.append(code)
-            continue
         bar = _bar_from_quote(conn, code, raw, today)
-        if bar is None:
-            quote_date = ((raw or {}).get("quote_date")
-                          if isinstance(raw, dict) else None)
-            if reported_at is not None or (quote_date and quote_date != today):
-                # 带时间的行情不可用时，保留缺失状态，避免用无时点行情覆盖。
-                missing.append(code)
-                continue
-            # 批量源缺失时才逐只请求，正常路径不再触发东方财富限流。
-            bar = _bar_from_quote(conn, code, fetch_realtime(code), today)
+        if (bar is None or
+                (reported_at is not None and reported_at <= decision_at)):
+            backup = tencent.get(code)
+            backup_at = (reported_quote_at(backup)
+                         if isinstance(backup, dict) else None)
+            backup_bar = _bar_from_quote(conn, code, backup, today)
+            if backup_bar is not None and backup_at is not None \
+                    and backup_at > decision_at:
+                bar, reported_at = backup_bar, backup_at
+            else:
+                if reported_at is not None and reported_at <= decision_at:
+                    missing.append(code)
+                    continue
+                quote_date = ((raw or {}).get("quote_date")
+                              if isinstance(raw, dict) else None)
+                if reported_at is not None or (quote_date and quote_date != today):
+                    # 已知时间落后时不允许换成无时点快照冒充新成交。
+                    missing.append(code)
+                    continue
+                # 保留既有 AKShare 逐股末级兜底；没有真实时点的报价不会
+                # 被赋予“源报告时间”，仅在既有撮合规则允许时使用。
+                raw = fetch_realtime(code)
+                bar = _bar_from_quote(conn, code, raw, today)
+                reported_at = reported_quote_at(raw) if isinstance(raw, dict) else None
         if bar is None:
             missing.append(code)
         else:

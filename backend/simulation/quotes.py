@@ -4,19 +4,37 @@ from __future__ import annotations
 import sqlite3
 
 
-def save_quotes(conn: sqlite3.Connection, rows: list[tuple[str, str, float, str]]) -> int:
-    """rows: (code, trade_date, price, captured_at)；同代码同日覆盖为最新快照。"""
-    if not rows:
+def save_quotes(conn: sqlite3.Connection, rows) -> int:
+    """存入可验证的实时快照。
+
+    兼容旧的 (code,date,price,captured_at) 四元组；新数据第五列是实际来源。
+    同一交易日只允许较晚时点的报价覆盖，防止并发/异步响应让市值倒退。
+    """
+    import math
+
+    valid = []
+    for row in rows:
+        if len(row) not in (4, 5):
+            continue
+        code, trade_date, price, captured_at = row[:4]
+        source = row[4] if len(row) == 5 else "akshare_realtime"
+        try:
+            value = float(price)
+        except (ValueError, TypeError):
+            continue
+        if not math.isfinite(value) or value <= 0:
+            continue
+        valid.append((code, trade_date, value, captured_at, source))
+    if not valid:
         return 0
     conn.executemany(
         "INSERT INTO quote_marks(code,trade_date,price,captured_at,source) "
-        "VALUES (?,?,?,?,'akshare_realtime') "
+        "VALUES (?,?,?,?,?) "
         "ON CONFLICT(code,trade_date) DO UPDATE SET price=excluded.price, "
-        "captured_at=excluded.captured_at, source=excluded.source",
-        [(code, trade_date, float(price), captured_at)
-         for code, trade_date, price, captured_at in rows if price is not None])
+        "captured_at=excluded.captured_at, source=excluded.source "
+        "WHERE excluded.captured_at >= quote_marks.captured_at", valid)
     conn.commit()
-    return len(rows)
+    return len(valid)
 
 
 def _latest_quote(conn: sqlite3.Connection, code: str) -> sqlite3.Row | None:

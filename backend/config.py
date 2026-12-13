@@ -57,6 +57,10 @@ class Settings:
     order_poll_full_scale_pct: float = field(
         default_factory=lambda: _f("ORDER_POLL_FULL_SCALE_PCT", 0.03))
 
+    # 交易时段持仓估值报价的最小刷新间隔；批量取数并与委托轮询共享存储。
+    quote_refresh_seconds: int = field(
+        default_factory=lambda: _bounded_i("QUOTE_REFRESH_SECONDS", 30, 15, 300))
+
     # 初筛
     prescreen_count: int = field(default_factory=lambda: _i("PRESCREEN_COUNT", 30))
     min_avg_amount_20d: float = field(default_factory=lambda: _f("MIN_AVG_AMOUNT_20D", 5e7))

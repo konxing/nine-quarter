@@ -26,7 +26,15 @@ def app(tmp_path, monkeypatch):
     for k in ("AI_BASE_URL", "AI_API_KEY", "AI_MODEL", "ARK_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(App, "refresh_status", lambda self, initial=False: None)
-    a = App(tmp_path)
+    try:
+        a = App(tmp_path)
+    except tk.TclError as exc:
+        # GitHub Actions Windows 服务会话有时能通过首次 Tk 探测，
+        # 但后续创建 Tcl 解释器缺少 tcl_findLibrary。仅针对这种
+        # 不完整 Tcl 运行环境跳过；其它 UI 初始化异常继续暴露。
+        if "tcl_findLibrary" in str(exc):
+            pytest.skip("运行器 Tcl/Tk 安装不完整，无法验证原生窗口")
+        raise
     a.withdraw()
     yield a
     a.destroy()
