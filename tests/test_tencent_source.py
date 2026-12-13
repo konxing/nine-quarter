@@ -101,3 +101,31 @@ def test_eastmoney_is_last_resort_and_timestamp_unverified(monkeypatch):
     out = wakeup.capture_quotes(["sh.600000"])
     assert out["sh.600000"]["source"] == "akshare_bulk_snapshot"
     assert out["sh.600000"]["timestamp_unverified"] is True
+
+
+def test_post_decision_execution_falls_back_to_newer_tencent_quote(monkeypatch):
+    import sqlite3
+    from backend.db import SCHEMA
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    clock = dt.datetime(2026, 12, 1, 10, 5, tzinfo=SH)
+    decision_at = dt.datetime(2026, 12, 1, 10, 0, tzinfo=SH)
+    monkeypatch.setattr(wakeup, "_now", lambda: clock)
+    monkeypatch.setattr(wakeup, "fetch_realtime_batch", lambda codes: {
+        "sh.600000": {
+            "latest": 10.0, "preclose": 10, "high": 10.2, "low": 9.8,
+            "quote_date": "2026-12-01", "quote_time": "09:59:59"}})
+    monkeypatch.setattr(wakeup, "fetch_tencent_batch", lambda codes: {
+        "sh.600000": {
+            "latest": 10.25, "preclose": 10, "high": 10.3, "low": 9.9,
+            "quote_date": "2026-12-01", "quote_time": "10:04:59"}})
+    try:
+        bars, _, missing = wakeup._fetch_execution_bars(
+            conn, ["sh.600000"], decision_at, "2026-12-01")
+        assert missing == []
+        assert bars["sh.600000"]["open"] == 10.25
+        assert bars["sh.600000"]["trade_at"] == "2026-12-01T10:04:59+08:00"
+    finally:
+        conn.close()
