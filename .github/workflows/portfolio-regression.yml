@@ -6,6 +6,10 @@ on:
   pull_request:
     branches:
       - main
+# Only validate the newest head; previous pushes must not occupy Windows runners.
+concurrency:
+  group: portfolio-regression-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
