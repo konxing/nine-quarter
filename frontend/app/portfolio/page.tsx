@@ -39,6 +39,7 @@ interface PortfolioData {
 }
 
 export default function PortfolioPage() {
+  const [refreshSeq, setRefreshSeq] = useState(0);
   const { data, loading, error } = useApi<PortfolioData>(async () => {
     const [account, ordersRes, tradesRes, wakeupsRes] = await Promise.all([
       getAccount().catch((e: unknown) => {
@@ -51,19 +52,52 @@ export default function PortfolioPage() {
     ]);
     return { account, orders: ordersRes.orders, trades: tradesRes.trades,
              wakeups: wakeupsRes.wakeups };
-  }, [], 30000);
+  }, [refreshSeq], 30000);
 
   const snapshots = sortSnapshots(data?.account?.snapshots ?? []);
   const latest: AccountSnapshot | null =
     snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
+  const holdings = data?.account?.positions ?? [];
+  const missingPrices = holdings.filter((p) => p.market_value === null).length;
+  const delayedPrices = holdings.filter((p) => p.price_stale).length;
+  const totalAssets =
+    missingPrices > 0
+      ? null
+      : finiteNumber(latest?.total_assets) ??
+        (holdings.length === 0 ? finiteNumber(data?.account?.account.cash) : null);
+  const initialCapital = finiteNumber(data?.account?.account.initial_capital);
 
   return (
     <div>
-      <h1 className="page-title">模拟投资</h1>
-      <p className="page-desc">
-        模拟账户的持仓、订单与成交记录，全部来自后端真实模拟数据（非实盘）。
-        持仓价优先使用当日盘中实时快照，未取得时回退最近收盘，价格列会标注时间。
-      </p>
+      <div className="portfolio-heading">
+        <div>
+          <h1 className="page-title">模拟投资</h1>
+          <p className="page-desc">
+            真实模拟账本 · 自动计算资金、持仓与收益。盘中优先使用有时间戳的行情，
+            缺失时回退历史收盘，价格与来源可核查。
+          </p>
+        </div>
+        <button
+          className="portfolio-refresh-btn"
+          type="button"
+          onClick={() => setRefreshSeq((v) => v + 1)}
+          disabled={loading}
+        >
+          {loading ? "正在读取…" : "刷新资产"}
+        </button>
+      </div>
+      {data?.account ? (
+        <p className="portfolio-valuation-note" role="status">
+          {missingPrices > 0
+            ? `有 ${missingPrices} 只持仓缺少有效价格，当前总资产与收益暂不展示，避免引用旧快照。`
+            : `总资产 = 可用资金 + 持仓市值，均按同一次账户查询计算。`}
+          {delayedPrices > 0
+            ? ` ${delayedPrices} 只持仓使用历史行情，请注意报价日期。`
+            : holdings.length > 0
+              ? " 当前持仓价格均有对应日期。"
+              : " 当前无持仓。"}
+        </p>
+      ) : null}
 
       {loading ? <Loading /> : null}
       {error ? <ErrorBox message={error} /> : null}
@@ -77,19 +111,13 @@ export default function PortfolioPage() {
               <div className="stat-grid">
                 <Stat
                   label="总资产"
-                  value={fmtMoney(
-                    finiteNumber(latest ? latest.total_assets : data.account.account.cash)
-                  )}
+                  value={fmtMoney(totalAssets)}
                   note={
-                    latest
-                      ? `${latest.is_live ? "当前估值" : "快照"} ${latest.date}（${
-                          latest.price_source === "realtime_snapshot"
-                            ? "盘中实时"
-                            : latest.price_source === "cash"
-                              ? "现金"
-                              : "收盘"
-                        }）`
-                      : "暂无快照，以可用资金计"
+                    missingPrices > 0
+                      ? "部分持仓缺价，暂无法计算"
+                      : latest
+                        ? `${latest.is_live ? "持仓同步估值" : "历史快照"} · 行情截至 ${latest.valuation_price_date || latest.date}`
+                        : "当前可用资金"
                   }
                 />
                 <Stat
@@ -98,9 +126,26 @@ export default function PortfolioPage() {
                   note={`初始资金 ${fmtMoney(finiteNumber(data.account.account.initial_capital))}`}
                 />
                 <Stat
+                  label="持仓市值"
+                  value={fmtMoney(missingPrices > 0 ? null : finiteNumber(latest?.market_value))}
+                  note={holdings.length > 0 ? `${holdings.length} 只股票` : "当前空仓"}
+                />
+                <Stat
+                  label="累计盈亏"
+                  value={fmtSignedMoney(
+                    totalAssets !== null && initialCapital !== null
+                      ? totalAssets - initialCapital : null
+                  )}
+                  valueClass={pnlClass(
+                    totalAssets !== null && initialCapital !== null
+                      ? totalAssets - initialCapital : null
+                  )}
+                  note="含买卖交易费用"
+                />
+                <Stat
                   label="累计收益率"
-                  value={fmtPctFraction(finiteNumber(latest?.cum_return))}
-                  valueClass={pnlClass(finiteNumber(latest?.cum_return))}
+                  value={fmtPctFraction(missingPrices > 0 ? null : finiteNumber(latest?.cum_return))}
+                  valueClass={pnlClass(missingPrices > 0 ? null : finiteNumber(latest?.cum_return))}
                 />
                 <Stat
                   label="最大回撤"
@@ -117,8 +162,8 @@ export default function PortfolioPage() {
                 {latest ? (
                   <Stat
                     label="浮动盈亏"
-                    value={fmtSignedMoney(finiteNumber(latest.unrealized_pnl))}
-                    valueClass={pnlClass(finiteNumber(latest.unrealized_pnl))}
+                    value={fmtSignedMoney(missingPrices > 0 ? null : finiteNumber(latest.unrealized_pnl))}
+                    valueClass={pnlClass(missingPrices > 0 ? null : finiteNumber(latest.unrealized_pnl))}
                   />
                 ) : null}
               </div>
@@ -184,10 +229,19 @@ export default function PortfolioPage() {
                             <td className="num">
                               {fmtNum(finiteNumber(pos.latest_price))}
                               {pos.price_source === "realtime_snapshot" && pos.price_time
-                                ? `（${pos.price_date ? `${pos.price_date} ` : ""}${pos.price_time.slice(11, 16)} 实时）`
+                                ? `（${pos.price_date ? `${pos.price_date} ` : ""}${pos.price_time.slice(11, 16)} ${pos.price_stale ? "历史快照" : "盘中"}）`
                                 : pos.price_date
                                   ? `（${pos.price_date} 收盘）`
                                   : ""}
+                              {pos.quote_provider ? (
+                                <span className="portfolio-quote-provider">
+                                  {` · ${pos.quote_provider === "sina_realtime"
+                                      ? "新浪"
+                                      : pos.quote_provider === "tencent_realtime"
+                                        ? "腾讯"
+                                        : "东方财富"}`}
+                                </span>
+                              ) : null}
                             </td>
                             <td className="num">
                               {fmtMoney(finiteNumber(pos.market_value))}
