@@ -655,7 +655,7 @@ def decode_child_output(data: bytes) -> str:
         preferred = locale.getpreferredencoding(False) or "gbk"
         # 有些终端默认 UTF-8，却会运行以 GBK 编码输出的 Windows 子进程。
         # 必须先用严格解码判断，不能一开始 errors=replace 造成中文乱码。
-        for encoding in dict.fromkeys((preferred, "gbk", "cp936")):
+        for encoding in dict.fromkeys(("gbk", "cp936", preferred)):
             try:
                 return data.decode(encoding)
             except (UnicodeDecodeError, LookupError):
