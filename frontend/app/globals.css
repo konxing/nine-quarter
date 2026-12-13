@@ -877,3 +877,48 @@ a {
   color: var(--text-sub);
   background: #eef2f7;
 }
+
+/* ---------- 模拟投资：刷新控制与估值口径 ---------- */
+.portfolio-heading {
+  display: flex;
+  gap: 18px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+.portfolio-heading > div { min-width: 0; }
+.portfolio-refresh-btn {
+  flex: 0 0 auto;
+  background: var(--card-bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 14px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.portfolio-refresh-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.portfolio-refresh-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.portfolio-refresh-btn:disabled { opacity: .55; cursor: default; }
+.portfolio-valuation-note {
+  font-size: 12px;
+  color: var(--text-sub);
+  margin: -5px 0 16px;
+  line-height: 1.7;
+}
+.portfolio-quote-provider {
+  color: var(--text-sub);
+  font-size: 11px;
+  white-space: nowrap;
+}
+@media (max-width: 600px) {
+  .portfolio-heading { flex-wrap: wrap; gap: 8px; }
+  .portfolio-refresh-btn { margin-bottom: 12px; }
+}
