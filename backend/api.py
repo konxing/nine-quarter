@@ -291,6 +291,10 @@ def account():
         for lot in lots:
             code = lot["code"]
             price, price_source, price_time, price_date = position_price(conn, code)
+            provider_row = (conn.execute(
+                "SELECT source FROM quote_marks WHERE code=? AND trade_date=?",
+                (code, price_date)).fetchone()
+                if price_source == "realtime_snapshot" and price_date else None)
             name = conn.execute("SELECT name,industry FROM stocks WHERE code=?",
                                 (code,)).fetchone()
             cost = lot["cost"]
@@ -315,6 +319,7 @@ def account():
                 "latest_price": price, "price_date": price_date,
                 "price_stale": bool(price_date and price_date <
                                     datetime.now(ZoneInfo(settings.timezone)).date().isoformat()),
+                "quote_provider": provider_row["source"] if provider_row else None,
                 "price_source": price_source, "price_time": price_time,
                 "valuation_available": priced,
                 "market_value": round(mv, 2) if mv is not None else None,
