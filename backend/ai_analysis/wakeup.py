@@ -32,6 +32,7 @@ from ..config import Settings
 from ..data_sources.akshare_source import fetch_realtime, fetch_realtime_bulk
 from ..data_sources.calendar import is_trading_day, next_trading_day
 from ..data_sources.sina_source import fetch_realtime_batch, reported_quote_at
+from ..data_sources.tencent_source import fetch_realtime_batch as fetch_tencent_batch
 from ..db import transaction
 from ..migrations import SCHEMA_VERSION
 from ..runtime.jobs import (
@@ -642,46 +643,83 @@ def _pending_orders_map(conn) -> dict[tuple[str, str], dict]:
 
 
 def _capture_quotes(codes: list[str]) -> dict[str, dict]:
-    """批量实时优先，东方财富兜底；来源和时间逐条记录，失败绝不补价。"""
+    """新浪 -> 腾讯 -> 东方财富，分批兜底，不重复抓取已经成功的代码。
+
+    新浪/腾讯返回的报价时间与当前上海日期不符时视为过期，继续换源。
+    东方财富单股/全市场行情没有可信时间戳：保留分析功能但显式标记，
+    不能让资产刷新或同日成交把 HTTP 请求时间伪装成实际行情时间。
+    """
+    wanted = sorted(set(codes))
+    if not wanted:
+        return {}
     quotes: dict[str, dict] = {}
-    missing: list[str] = []
     today = _now().date().isoformat()
     try:
-        batch = fetch_realtime_batch(codes)
+        batch = fetch_realtime_batch(wanted)
     except Exception as exc:
-        log.warning("新浪批量行情异常，转东方财富兜底：%s", exc)
+        log.warning("新浪批量行情异常，转腾讯兜底：%s", exc)
         batch = {}
-    for code in codes:
+
+    missing: list[str] = []
+    for code in wanted:
         normalized = _normalize_quote(batch.get(code))
         if normalized is None:
             quotes[code] = {"available": False}
             missing.append(code)
+            continue
+        entry = dict(normalized, captured_at=_iso(_now()), source="sina_realtime")
+        if entry.get("quote_date") and entry["quote_date"] != today:
+            entry["stale"] = True
+            quotes[code] = entry
+            missing.append(code)
         else:
-            entry = dict(normalized, captured_at=_iso(_now()),
-                         source="sina_realtime")
-            if entry.get("quote_date") and entry["quote_date"] != today:
-                entry["stale"] = True
+            if reported_quote_at(entry) is None:
+                entry["timestamp_unverified"] = True
             quotes[code] = entry
     if not missing:
         return quotes
-    # 新浪批量失败时，用一次东方财富全市场快照兜底。
-    bulk = fetch_realtime_bulk(missing)
-    still_missing: list[str] = []
+
+    try:
+        tencent = fetch_tencent_batch(missing)
+    except Exception as exc:
+        log.warning("腾讯批量行情异常，转东方财富兜底：%s", exc)
+        tencent = {}
+    pending: list[str] = []
     for code in missing:
+        normalized = _normalize_quote(tencent.get(code))
+        if normalized is None or normalized.get("quote_date") != today \
+                or reported_quote_at(normalized) is None:
+            pending.append(code)
+            continue
+        quotes[code] = dict(normalized, captured_at=_iso(_now()),
+                            source="tencent_realtime")
+    if not pending:
+        return quotes
+
+    # 一次全市场批量快照，避免每只股票都请求 push2。
+    try:
+        bulk = fetch_realtime_bulk(pending)
+    except Exception as exc:
+        log.warning("东方财富批量行情异常：%s", exc)
+        bulk = {}
+    still_missing: list[str] = []
+    for code in pending:
         normalized = _normalize_quote(bulk.get(code))
         if normalized is None:
             still_missing.append(code)
             continue
         quotes[code] = dict(normalized, captured_at=_iso(_now()),
-                            source="akshare_bulk_snapshot")
-    # 最后才逐只请求，避免正常路径触发东方财富 push2 限流。
-    for code in still_missing:
+                            source="akshare_bulk_snapshot",
+                            timestamp_unverified=True)
+    # 最后才逐只请求，限额保护：只尝试至多 10 只；其余保持 unavailable/stale。
+    for code in still_missing[:10]:
         raw = fetch_realtime(code)
         normalized = _normalize_quote(raw)
         if normalized is None:
             continue
         quotes[code] = dict(normalized, captured_at=_iso(_now()),
-                            source="akshare_realtime")
+                            source="akshare_realtime",
+                            timestamp_unverified=True)
     return quotes
 
 
