@@ -468,3 +468,49 @@ def test_account_preserves_existing_response_and_descending_snapshots(client):
     assert position["unrealized_pnl"] == 1000
     assert position["weight"] == pytest.approx(11000 / 101000, abs=0.0001)
     assert position["ai_advice"] is None
+
+
+def test_asset_summary_uses_current_holdings_when_latest_saved_date_is_newer(client):
+    """回归：持仓价早于账户快照日期时，旧版错误地完全跳过当前估值。"""
+    conn = connect(settings.db_path)
+    try:
+        conn.execute(
+            "INSERT INTO account_daily(date,cash,market_value,total_assets,unrealized_pnl,"
+            "realized_pnl,cum_return,peak_assets,max_drawdown) "
+            "VALUES ('2026-12-05',90000,30000,120000,20000,0,0.2,120000,0)")
+        conn.commit()
+    finally:
+        conn.close()
+    seed_current_price(client, date="2026-11-29", price=11.0)
+
+    data = client.get("/api/account").json()
+    live = data["snapshots"][0]
+    assert live["is_live"] is True
+    assert live["date"] == "2026-12-05"
+    assert live["total_assets"] == 101000
+    assert live["cash"] + live["market_value"] == live["total_assets"]
+    assert live["unrealized_pnl"] == 1000
+    assert live["valuation_price_date"] == "2026-11-29"
+    assert data["positions"][0]["market_value"] == 11000
+    assert data["positions"][0]["weight"] == pytest.approx(11000 / 101000, abs=1e-4)
+
+
+def test_fully_sold_account_does_not_keep_old_market_value(client):
+    """回归：空仓时现金一致不代表旧快照的市值已经清零。"""
+    conn = connect(settings.db_path)
+    try:
+        conn.execute("DELETE FROM position_lots")
+        conn.execute("UPDATE account SET cash=110000,realized_pnl=10000 WHERE id=1")
+        conn.execute(
+            "INSERT INTO account_daily(date,cash,market_value,total_assets,unrealized_pnl,"
+            "realized_pnl,cum_return,peak_assets,max_drawdown) "
+            "VALUES ('2026-12-05',110000,5000,115000,5000,10000,0.15,115000,0)")
+        conn.commit()
+    finally:
+        conn.close()
+    data = client.get("/api/account").json()
+    assert data["positions"] == []
+    assert data["snapshots"][0]["is_live"] is True
+    assert data["snapshots"][0]["market_value"] == 0
+    assert data["snapshots"][0]["total_assets"] == 110000
+    assert data["snapshots"][0]["unrealized_pnl"] == 0
