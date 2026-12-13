@@ -81,6 +81,9 @@ export interface AccountSnapshot {
   /** 后端按当前持仓与最新价格合成的今日估值点，不是落库的收盘快照 */
   is_live?: boolean;
   price_source?: string;
+  /** 最旧持仓行情日期；与快照日期分离，避免把旧价格标成今日实时 */
+  valuation_price_date?: string | null;
+  valuation_stale?: boolean;
 }
 
 export interface StatusResponse {
@@ -194,6 +197,10 @@ export interface Position {
   price_source?: "realtime_snapshot" | "daily_close" | string | null;
   /** 实时快照抓取时间（ISO） */
   price_time?: string | null;
+  /** 实时行情来自新浪、腾讯还是东方财富 */
+  quote_provider?: string | null;
+  /** 最近可用价格是否并非当日行情 */
+  price_stale?: boolean;
   /** 是否有可用价格；无行情时市值/盈亏/仓位均为 null，不得用成本价冒充 */
   valuation_available?: boolean;
   market_value: number | null;
