@@ -693,6 +693,9 @@ def _capture_quotes(codes: list[str]) -> dict[str, dict]:
             continue
         quotes[code] = dict(normalized, captured_at=_iso(_now()),
                             source="tencent_realtime")
+    # 不能用“不带源时间戳”的东方财富快照去覆盖明确属于前一日的
+    # 新浪报价；否则旧数据会在 AI 审计里伪装成当前行情。
+    pending = [code for code in pending if not quotes.get(code, {}).get("stale")]
     if not pending:
         return quotes
 
