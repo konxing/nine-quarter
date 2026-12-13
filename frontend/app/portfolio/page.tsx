@@ -239,7 +239,9 @@ export default function PortfolioPage() {
                                       ? "新浪"
                                       : pos.quote_provider === "tencent_realtime"
                                         ? "腾讯"
-                                        : "东方财富"}`}
+                                        : pos.quote_provider.startsWith("akshare")
+                                          ? "东方财富"
+                                          : "其他来源"}`}
                                 </span>
                               ) : null}
                             </td>
