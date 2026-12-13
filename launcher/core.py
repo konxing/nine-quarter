@@ -648,12 +648,19 @@ def _kill_tree(pid: int) -> None:
 
 
 def decode_child_output(data: bytes) -> str:
-    """Decode child-process output on Windows without corrupting Chinese text."""
+    """优先 UTF-8，兼容传统 Windows GBK 输出，也支持 UTF-8 运行器测试。"""
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        return data.decode(locale.getpreferredencoding(False) or "gbk",
-                           errors="replace")
+        preferred = locale.getpreferredencoding(False) or "gbk"
+        # 有些终端默认 UTF-8，却会运行以 GBK 编码输出的 Windows 子进程。
+        # 必须先用严格解码判断，不能一开始 errors=replace 造成中文乱码。
+        for encoding in dict.fromkeys((preferred, "gbk", "cp936")):
+            try:
+                return data.decode(encoding)
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return data.decode(preferred, errors="replace")
 
 
 def run_step(cmd: list[str], cwd: Path, log, stop: threading.Event | None = None,
