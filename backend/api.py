@@ -98,16 +98,18 @@ def _latest_ai_review(conn: sqlite3.Connection) -> dict | None:
 
 def _live_snapshot(account, positions: list[dict],
                    snapshots: list[dict]) -> dict | None:
-    """用当前持仓与最新价格生成“今日估值点”，与持仓表严格同源。
+    """按同一次查询读到的现金、持仓、价格重算资产，不以旧快照充当当前资产。
 
-    仅在全部持仓都有价格时返回；写库的 account_daily 仍是历史快照，
-    这里只修正只读响应，避免页面顶部汇总和曲线落后于持仓最新价。
+    旧版使用 max(持仓行情日期) 作为实时点日期，若最后一次记账日更晚，
+    就放弃实时估值，导致持仓已变化而顶部总资产/收益仍显示旧账。
+    对可估值持仓取日期与最近记账日期的较大值；保留实际行情日期供前端
+    标注过期，不会冒充今天的实时价格。
     """
     cash = float(account["cash"])
     realized = float(account["realized_pnl"])
     initial = float(account["initial_capital"])
-    now = datetime.now(ZoneInfo(settings.timezone))
-    today = now.date().isoformat()
+    today = datetime.now(ZoneInfo(settings.timezone)).date().isoformat()
+    latest_saved = snapshots[0]["date"] if snapshots else ""
 
     if positions:
         if any(p.get("market_value") is None for p in positions):
@@ -115,30 +117,35 @@ def _live_snapshot(account, positions: list[dict],
         market_value = sum(float(p["market_value"]) for p in positions)
         unrealized = sum(float(p["unrealized_pnl"]) for p in positions)
         dates = [p["price_date"] for p in positions if p.get("price_date")]
-        date = max(dates) if dates else today
-        realtime = any(p.get("price_source") == "realtime_snapshot"
-                       for p in positions)
-        price_source = "realtime_snapshot" if realtime else "daily_close"
+        newest_price_date = max(dates) if dates else ""
+        oldest_price_date = min(dates) if dates else ""
+        date = max(newest_price_date, latest_saved) or today
+        price_source = (
+            "realtime_snapshot"
+            if any(p.get("price_source") == "realtime_snapshot" for p in positions)
+            else "daily_close")
     else:
-        # 无持仓时总资产等于现金；现金/已实现盈亏未变化则不新增点。
-        if snapshots and abs(float(snapshots[0]["cash"]) - cash) < 1e-9 \
-                and abs(float(snapshots[0]["realized_pnl"]) - realized) < 1e-9:
+        # 全部卖出后，即使现金与已实现盈亏恰好等于旧快照，
+        # 旧快照的市值不一定为零；必须用现金重算总资产。
+        if snapshots and float(snapshots[0]["market_value"]) == 0 \
+                and abs(float(snapshots[0]["cash"]) - cash) < 1e-6 \
+                and abs(float(snapshots[0]["total_assets"]) - cash) < 1e-6 \
+                and abs(float(snapshots[0]["realized_pnl"]) - realized) < 1e-6:
             return None
         market_value = 0.0
         unrealized = 0.0
-        date = today
+        oldest_price_date = ""
+        date = max(today, latest_saved)
         price_source = "cash"
 
-    if snapshots and date < snapshots[0]["date"]:
-        return None
-    prev = next((s for s in snapshots if s["date"] < date), None)
+    prev = next((row for row in snapshots if row["date"] < date), None)
     prev_peak = float(prev["peak_assets"]) if prev and prev["peak_assets"] is not None \
         else initial
     prev_mdd = float(prev["max_drawdown"]) if prev and prev["max_drawdown"] is not None \
         else 0.0
     total = cash + market_value
     peak = max(prev_peak, total)
-    dd = (peak - total) / peak if peak else 0.0
+    drawdown = (peak - total) / peak if peak else 0.0
     return {
         "date": date, "cash": round(cash, 2),
         "market_value": round(market_value, 2),
@@ -147,9 +154,10 @@ def _live_snapshot(account, positions: list[dict],
         "realized_pnl": round(realized, 2),
         "cum_return": round(total / initial - 1, 6) if initial else 0.0,
         "peak_assets": round(peak, 2),
-        "max_drawdown": round(max(prev_mdd, dd), 6),
-        "is_live": True,
-        "price_source": price_source,
+        "max_drawdown": round(max(prev_mdd, drawdown), 6),
+        "is_live": True, "price_source": price_source,
+        "valuation_price_date": oldest_price_date or None,
+        "valuation_stale": bool(oldest_price_date and oldest_price_date < today),
     }
 
 
@@ -270,6 +278,9 @@ def picks(date: str | None = None):
 def account():
     conn = _conn()
     try:
+        # 账户 GET 按最短刷新间隔共用一次实时批量请求；交易时段外不联网。
+        from .simulation.quote_refresh import refresh_held_quotes
+        refresh_held_quotes(conn, settings.quote_refresh_seconds)
         acc = conn.execute("SELECT * FROM account WHERE id=1").fetchone()
         if acc is None:
             raise HTTPException(404, "账户未初始化")
@@ -302,6 +313,8 @@ def account():
                 "shares": lot["shares"], "avg_cost": round(cost / lot["shares"], 3),
                 "cost_amount": cost,
                 "latest_price": price, "price_date": price_date,
+                "price_stale": bool(price_date and price_date <
+                                    datetime.now(ZoneInfo(settings.timezone)).date().isoformat()),
                 "price_source": price_source, "price_time": price_time,
                 "valuation_available": priced,
                 "market_value": round(mv, 2) if mv is not None else None,
