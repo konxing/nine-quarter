@@ -17,8 +17,8 @@ log = logging.getLogger("nine-quarter.tencent")
 TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q="
 MAX_BATCH_CODES = 50
 FAILURE_COOLDOWN_SECONDS = 60.0
-_SYMBOL = re.compile(r"^(sh|sz)\\.([0-9]{6})$")
-_QUOTE_LINE = re.compile(r'v_((?:sh|sz)[0-9]{6})="([^"\\r\\n]*)";?')
+_SYMBOL = re.compile(r"^(sh|sz)\.([0-9]{6})$")
+_QUOTE_LINE = re.compile(r'v_((?:sh|sz)[0-9]{6})="([^"\r\n]*)";?')
 _TIMESTAMP = re.compile(r"^[0-9]{14}$")
 _lock = threading.Lock()
 _retry_after = 0.0
